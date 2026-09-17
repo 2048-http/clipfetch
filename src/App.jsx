@@ -4,7 +4,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { siBilibili, siKuaishou, siTiktok, siXiaohongshu } from 'simple-icons'
 import 'altcha/i18n/zh-cn'
 import 'altcha'
-import { API_BASE_URL, loginWithPassword, normalizeAvatarUrl, registerWithVerification, sendLoginCode, sendRegisterCode } from './lib/authApi'
+import QRCode from 'qrcode'
+import { API_BASE_URL, checkQrLoginSession, createQrLoginSession, loginWithPassword, normalizeAvatarUrl, registerWithVerification, sendLoginCode, sendRegisterCode } from './lib/authApi'
 import { getAccountProfile } from './lib/accountApi'
 import { deleteParseRecord, getParseRecord, getParseRecords } from './lib/parseRecordsApi'
 import { addFavorite, checkFavoriteIds, getFavorites, removeFavorite } from './lib/favoritesApi'
@@ -14,7 +15,7 @@ import {
   AlertCircle, ArrowRight, CalendarDays, Check, CheckCircle2, ChevronLeft, ChevronRight, ClipboardPaste, Clock3, Copy,
   Clipboard, Download, FileText, FileVideo2, FolderDown, FolderOpen, Gauge, Heart, History, Home, Images, Info, Link2, ListVideo, Maximize2, Monitor, MoreHorizontal,
   Pause, Play, RefreshCw, RotateCcw, Settings, ShieldCheck, Sparkles, Video, Volume2, VolumeX, X, Eye, EyeOff, Zap,
-  KeyRound, LockKeyhole, LogOut, Mail, MousePointerClick, Smartphone, Trash2, UserRound,
+  KeyRound, LockKeyhole, LogOut, Mail, MousePointerClick, QrCode, Smartphone, Trash2, UserRound,
 } from 'lucide-react'
 import './App.css'
 
@@ -306,6 +307,93 @@ function PasswordField({ label, value, onChange, placeholder = '请输入密码'
   return <label className="auth-field"><span>{label}</span><div><LockKeyhole size={17} /><input type={visible ? 'text' : 'password'} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} autoComplete={autoComplete} /><button type="button" aria-label={visible ? '隐藏密码' : '显示密码'} onClick={() => setVisible((shown) => !shown)}>{visible ? <EyeOff size={17} /> : <Eye size={17} />}</button></div></label>
 }
 
+function QrLoginPanel({ onAuthenticated }) {
+  const [qrData, setQrData] = useState('')
+  const [remaining, setRemaining] = useState(300)
+  const [revision, setRevision] = useState(0)
+  const [loadError, setLoadError] = useState('')
+  const [status, setStatus] = useState('loading')
+
+  useEffect(() => {
+    let active = true
+    let countdownTimer
+    let pollTimer
+
+    const start = async () => {
+      try {
+        const session = await createQrLoginSession()
+        if (!active) return
+        setRemaining(session.expiresIn)
+        const expiresAt = Date.now() + session.expiresIn * 1000
+        const data = await QRCode.toDataURL(session.content, {
+          width: 260,
+          margin: 2,
+          errorCorrectionLevel: 'H',
+          color: { dark: '#17263b', light: '#ffffff' },
+        })
+        if (!active) return
+        setQrData(data)
+        setStatus('pending')
+        countdownTimer = window.setInterval(() => setRemaining(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))), 1000)
+
+        const poll = async () => {
+          try {
+            const result = await checkQrLoginSession(session.token)
+            if (!active) return
+            setStatus(result.status)
+            if (result.status === 'confirmed' && result.user) { onAuthenticated(result.user, true); return }
+            if (['expired', 'cancelled'].includes(result.status)) return
+            pollTimer = window.setTimeout(poll, 1500)
+          } catch (requestError) {
+            if (!active) return
+            setLoadError(requestError instanceof Error ? requestError.message : '扫码登录服务异常')
+            setStatus('error')
+          }
+        }
+        pollTimer = window.setTimeout(poll, 1000)
+      } catch (requestError) {
+        if (!active) return
+        setLoadError(requestError instanceof Error ? requestError.message : '二维码生成失败，请重试')
+        setStatus('error')
+      }
+    }
+
+    start()
+    return () => { active = false; window.clearInterval(countdownTimer); window.clearTimeout(pollTimer) }
+  }, [revision, onAuthenticated])
+
+  const refresh = () => {
+    setQrData('')
+    setLoadError('')
+    setRemaining(300)
+    setStatus('loading')
+    setRevision((value) => value + 1)
+  }
+
+  const expired = remaining === 0 || ['expired', 'cancelled'].includes(status)
+
+  return (
+    <section className="qr-login-panel" aria-labelledby="qr-login-title">
+      <div className={`qr-login-code ${qrData ? 'is-ready' : ''}`}>
+        <span className="qr-corner corner-top-left" /><span className="qr-corner corner-top-right" />
+        <span className="qr-corner corner-bottom-left" /><span className="qr-corner corner-bottom-right" />
+        {qrData && <img src={qrData} alt="ClipFetch 扫码登录二维码" />}
+        {!qrData && !loadError && <span className="qr-loading"><span className="spinner dark" />正在生成</span>}
+        {!expired && qrData && <span className="qr-scan-line" aria-hidden="true" />}
+        {expired && <button className="qr-expired" type="button" onClick={refresh}><RefreshCw size={22} /><strong>二维码已失效</strong><small>点击刷新</small></button>}
+      </div>
+      <div className="qr-login-copy">
+        <span className="qr-login-icon"><Smartphone size={19} /></span>
+        <div><strong id="qr-login-title">使用清影 App 扫码</strong><p>打开清影 App，在“我的”中选择扫码登录</p></div>
+      </div>
+      <div className="qr-login-status" aria-live="polite">
+        {loadError ? <span className="is-error">{loadError}</span> : status === 'scanned' ? <><i />已扫码，请在手机端确认</> : !expired ? <><i />等待扫码 <small>{remaining}s</small></> : <span>请刷新二维码</span>}
+        <button type="button" onClick={refresh} aria-label="刷新二维码"><RefreshCw size={14} />刷新</button>
+      </div>
+    </section>
+  )
+}
+
 function LegalDocumentModal({ documentType, onClose }) {
   const legalDocument = legalDocuments[documentType]
   const modalRef = useRef(null)
@@ -430,7 +518,7 @@ function AuthScreen({ onAuthenticated }) {
   const loginIdentifier = loginMethod === 'username' ? account.trim() : loginMethod === 'phone' ? phone.trim() : email.trim()
   const verificationMethod = mode === 'register' ? registerMethod : loginMethod
   const verificationIdentifier = verificationMethod === 'phone' ? phone.trim() : email.trim()
-  const needsVerification = mode === 'register' || (mode === 'login' && loginMethod !== 'username')
+  const needsVerification = mode === 'register' || (mode === 'login' && ['phone', 'email'].includes(loginMethod))
 
   const requestVerificationCode = async () => {
     setError(''); setCodeNotice('')
@@ -517,12 +605,14 @@ function AuthScreen({ onAuthenticated }) {
                   <button className={loginMethod === 'username' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'username'} onClick={() => switchLoginMethod('username')}><UserRound size={15} />账号</button>
                   <button className={loginMethod === 'phone' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'phone'} onClick={() => switchLoginMethod('phone')}><Smartphone size={15} />手机号</button>
                   <button className={loginMethod === 'email' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'email'} onClick={() => switchLoginMethod('email')}><Mail size={15} />邮箱</button>
+                  <button className={loginMethod === 'qr' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'qr'} onClick={() => switchLoginMethod('qr')}><QrCode size={15} />扫码</button>
                 </div>}
                 {mode === 'register' && <div className="login-method-tabs is-register" data-active={registerMethod} role="tablist" aria-label="注册方式">
                   <button className={registerMethod === 'phone' ? 'is-active' : ''} type="button" role="tab" aria-selected={registerMethod === 'phone'} onClick={() => switchRegisterMethod('phone')}><Smartphone size={15} />手机号注册</button>
                   <button className={registerMethod === 'email' ? 'is-active' : ''} type="button" role="tab" aria-selected={registerMethod === 'email'} onClick={() => switchRegisterMethod('email')}><Mail size={15} />邮箱注册</button>
                 </div>}
                 <div className="auth-form-content" key={`${mode}-${mode === 'login' ? loginMethod : mode === 'register' ? registerMethod : 'default'}`}>
+                {mode === 'login' && loginMethod === 'qr' && <QrLoginPanel onAuthenticated={onAuthenticated} />}
                 {mode === 'register' && <div className="auth-register-row">
                   <label className="auth-field"><span>用户名</span><div><UserRound size={17} /><input value={name} maxLength={30} onChange={(event) => setName(event.target.value)} placeholder="2–30 个字符" autoComplete="username" /></div></label>
                   {registerMethod === 'phone' ? <label className="auth-field"><span>手机号</span><div><Smartphone size={17} /><input type="tel" inputMode="numeric" maxLength={11} value={phone} onChange={(event) => setPhone(event.target.value.replace(/\D/g, '').slice(0, 11))} placeholder="11 位手机号" autoComplete="tel" /></div></label> : <label className="auth-field"><span>邮箱</span><div><Mail size={17} /><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="name@example.com" autoComplete="email" /></div></label>}
@@ -535,15 +625,15 @@ function AuthScreen({ onAuthenticated }) {
                   <label className="auth-field auth-code-field"><span>{verificationMethod === 'phone' ? '短信验证码' : '邮箱验证码'}</span><div><KeyRound size={17} /><input inputMode="numeric" maxLength={6} value={loginCode} onChange={(event) => setLoginCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="请输入 6 位验证码" autoComplete="one-time-code" /><button className="send-code-button" type="button" disabled={codeSending || codeCountdown > 0 || !humanPayload} onClick={requestVerificationCode}>{codeSending ? '发送中…' : codeCountdown > 0 ? `${codeCountdown}s 后重发` : '获取验证码'}</button></div></label>
                   {codeNotice && <div className="auth-code-notice" role="status"><CheckCircle2 size={15} />{codeNotice}</div>}
                 </>}
-                {mode === 'register' ? <div className="auth-register-row"><PasswordField label="密码" value={password} onChange={setPassword} placeholder="至少 6 个字符" autoComplete="new-password" /><PasswordField label="确认密码" value={confirmPassword} onChange={setConfirmPassword} placeholder="再次输入密码" autoComplete="new-password" /></div> : mode !== 'forgot' && <PasswordField label="密码" value={password} onChange={setPassword} placeholder="请输入密码" autoComplete="current-password" />}
-                {mode === 'login' && <div className="auth-options"><label><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} /><span>保持登录</span></label><button type="button" onClick={() => switchMode('forgot')}>忘记密码？</button></div>}
+                {mode === 'register' ? <div className="auth-register-row"><PasswordField label="密码" value={password} onChange={setPassword} placeholder="至少 6 个字符" autoComplete="new-password" /><PasswordField label="确认密码" value={confirmPassword} onChange={setConfirmPassword} placeholder="再次输入密码" autoComplete="new-password" /></div> : mode !== 'forgot' && loginMethod !== 'qr' && <PasswordField label="密码" value={password} onChange={setPassword} placeholder="请输入密码" autoComplete="current-password" />}
+                {mode === 'login' && loginMethod !== 'qr' && <div className="auth-options"><label><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} /><span>保持登录</span></label><button type="button" onClick={() => switchMode('forgot')}>忘记密码？</button></div>}
                 {mode === 'register' && <label className="auth-agreement"><input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} /><span>我已阅读并同意 <button type="button" onClick={(event) => { event.preventDefault(); setLegalDocument('terms') }}>服务条款</button> 和 <button type="button" onClick={(event) => { event.preventDefault(); setLegalDocument('privacy') }}>隐私政策</button></span></label>}
                 {error && <div className="auth-error" role="alert"><X size={14} />{error}</div>}
-                <button className="auth-submit" type="submit" disabled={loading}>{loading ? <><span className="spinner" />请稍候…</> : <>{mode === 'login' ? '登录' : mode === 'register' ? '创建账户' : '发送重置邮件'}<ArrowRight size={17} /></>}</button>
+                {(mode !== 'login' || loginMethod !== 'qr') && <button className="auth-submit" type="submit" disabled={loading}>{loading ? <><span className="spinner" />请稍候…</> : <>{mode === 'login' ? '登录' : mode === 'register' ? '创建账户' : '发送重置邮件'}<ArrowRight size={17} /></>}</button>}
                 {mode === 'forgot' && <button className="auth-back" type="button" onClick={() => switchMode('login')}><ChevronRight size={15} />返回登录</button>}
                 </div>
               </form>
-              <div className="auth-security"><ShieldCheck size={14} />密码经过加密传输，ClipFetch 不会保存明文密码</div>
+              <div className="auth-security"><ShieldCheck size={14} />{mode === 'login' && loginMethod === 'qr' ? '二维码仅用于本次登录，5 分钟后自动失效' : '密码经过加密传输，ClipFetch 不会保存明文密码'}</div>
             </>
           )}
         </div>
