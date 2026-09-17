@@ -1,7 +1,8 @@
 {
   "name": "clipfetch",
   "private": true,
-  "version": "0.1.1",
+  "version": "1.1.4",
+  "buildNumber": 114,
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -16,6 +17,7 @@
     "@tauri-apps/api": "^2.11.1",
     "altcha": "^3.2.2",
     "lucide-react": "^1.46.0",
+    "qrcode": "^1.5.4",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "simple-icons": "^16.31.0"

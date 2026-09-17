@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -11,6 +16,139 @@ fn hide_console(command: &mut Command) {
 
 #[cfg(not(target_os = "windows"))]
 fn hide_console(_command: &mut Command) {}
+
+#[cfg(target_os = "windows")]
+fn shell_open_directory(directory: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        #[link_name = "ShellExecuteW"]
+        fn shell_execute_w(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_command: i32,
+        ) -> isize;
+    }
+
+    let operation: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = directory
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        shell_execute_w(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result <= 32 {
+        Err(format!("Windows 无法打开目录（ShellExecute 错误码：{result}）"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn shell_open_url(url: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        #[link_name = "ShellExecuteW"]
+        fn shell_execute_w(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_command: i32,
+        ) -> isize;
+    }
+
+    let operation: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(url)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        shell_execute_w(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result <= 32 {
+        Err(format!("Windows 无法打开更新地址（ShellExecute 错误码：{result}）"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn shell_open_url(url: &str) -> Result<(), String> {
+    let mut command = Command::new("xdg-open");
+    command.arg(url);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开更新地址：{error}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn shell_open_directory(directory: &Path) -> Result<(), String> {
+    let mut command = Command::new("xdg-open");
+    command.arg(directory);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开下载目录：{error}"))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    phase: String,
+    current: usize,
+    total: usize,
+    percent: Option<f64>,
+    file_name: Option<String>,
+}
+
+fn emit_download_progress(
+    app: &tauri::AppHandle,
+    phase: &str,
+    current: usize,
+    total: usize,
+    percent: Option<f64>,
+    file_name: Option<String>,
+) {
+    use tauri::Emitter;
+    let _ = app.emit("download-progress", DownloadProgress {
+        phase: phase.to_string(),
+        current,
+        total: total.max(1),
+        percent,
+        file_name,
+    });
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +163,10 @@ struct VideoInfo {
 struct DownloadFile {
     url: String,
     label: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    poster: Option<String>,
 }
 
 fn validate_url(url: &str) -> Result<(), String> {
@@ -61,6 +203,106 @@ fn image_extension(url: &str) -> &'static str {
     else if path.ends_with(".gif") { "gif" }
     else if path.ends_with(".avif") { "avif" }
     else { "jpg" }
+}
+
+fn download_remote_file(url: &str, file_path: &Path, error_label: &str) -> Result<(), String> {
+    let mut curl = Command::new("curl.exe");
+    curl.args([
+        "--location",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "1",
+        "--connect-timeout",
+        "15",
+        "--user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+        "--output",
+    ])
+    .arg(file_path)
+    .arg(url);
+    hide_console(&mut curl);
+    let output = curl
+        .output()
+        .map_err(|_| format!("系统未找到 curl.exe，无法下载{error_label}"))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(file_path);
+        return Err(format!(
+            "{error_label}下载失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn download_live_gif(url: &str, poster_url: Option<&str>, file_path: &Path) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let temporary_path = std::env::temp_dir().join(format!(
+        "clipfetch-live-{}-{stamp}.mp4",
+        std::process::id()
+    ));
+    if let Err(error) = download_remote_file(url, &temporary_path, "动图片段") {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+
+    let poster_path = poster_url.map(|poster| {
+        std::env::temp_dir().join(format!(
+            "clipfetch-live-{}-{stamp}-poster.{}",
+            std::process::id(),
+            image_extension(poster)
+        ))
+    });
+    if let (Some(poster), Some(path)) = (poster_url, poster_path.as_ref()) {
+        if download_remote_file(poster, path, "动图封面").is_err() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let has_poster = poster_path.as_ref().is_some_and(|path| path.exists());
+
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if has_poster {
+        ffmpeg.args(["-loop", "1", "-t", "0.08", "-i"]).arg(poster_path.as_ref().unwrap());
+    }
+    ffmpeg.args(["-i"]).arg(&temporary_path);
+    if has_poster {
+        ffmpeg.args([
+            "-filter_complex",
+            "[0:v]fps=15,scale=720:-2,trim=duration=0.08,setpts=PTS-STARTPTS[still];[1:v]fps=15,scale=720:-2,setpts=PTS-STARTPTS[motion];[still][motion]concat=n=2:v=1:a=0,fps=15,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a[gifv]",
+            "-map",
+            "[gifv]",
+        ]);
+    } else {
+        ffmpeg.args([
+            "-vf",
+            "fps=15,scale=w='min(720,iw)':h=-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+        ]);
+    }
+    ffmpeg.args(["-an", "-loop", "0", "-f", "gif"]).arg(file_path);
+    hide_console(&mut ffmpeg);
+    let ffmpeg_output = ffmpeg
+        .output()
+        .map_err(|_| "未找到 ffmpeg，无法合成 GIF 动图，请先安装并加入 PATH".to_string());
+    let _ = fs::remove_file(&temporary_path);
+    if let Some(path) = poster_path {
+        let _ = fs::remove_file(path);
+    }
+    let ffmpeg_output = ffmpeg_output?;
+    if !ffmpeg_output.status.success() {
+        let _ = fs::remove_file(file_path);
+        return Err(format!(
+            "GIF 动图合成失败：{}",
+            String::from_utf8_lossy(&ffmpeg_output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn available_file_path(directory: &Path, stem: &str, extension: &str) -> PathBuf {
@@ -147,18 +389,27 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 #[tauri::command]
 fn open_directory(path: Option<String>) -> Result<String, String> {
     let directory = resolve_download_directory(path, default_download_directory())?;
-    let mut command = Command::new("explorer.exe");
-    command.arg(&directory);
-    hide_console(&mut command);
-    command.spawn().map_err(|error| format!("无法打开下载目录：{error}"))?;
+    shell_open_directory(&directory)?;
     Ok(directory.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let normalized = url.trim();
+    if !(normalized.starts_with("https://") || normalized.starts_with("http://")) {
+        return Err("更新地址必须是有效的 http(s) 地址".into());
+    }
+    shell_open_url(normalized)?;
+    Ok(())
 }
 
 #[tauri::command]
 async fn parse_video(url: String) -> Result<VideoInfo, String> {
     validate_url(&url)?;
-    let output = Command::new("yt-dlp")
-        .args(["--dump-single-json", "--no-playlist", "--skip-download", &url])
+    let mut command = Command::new("yt-dlp");
+    command.args(["--dump-single-json", "--no-playlist", "--skip-download", &url]);
+    hide_console(&mut command);
+    let output = command
         .output()
         .map_err(|_| "未找到 yt-dlp，请先安装并将它加入 PATH".to_string())?;
     if !output.status.success() {
@@ -179,36 +430,54 @@ async fn parse_video(url: String) -> Result<VideoInfo, String> {
 }
 
 #[tauri::command]
-async fn download_video(url: String, title: Option<String>, directory: Option<String>, quality: Option<String>) -> Result<String, String> {
+async fn download_video(
+    app: tauri::AppHandle,
+    url: String,
+    title: Option<String>,
+    directory: Option<String>,
+    quality: Option<String>,
+) -> Result<String, String> {
     validate_url(&url)?;
     let directory = resolve_download_directory(directory, default_download_directory())?;
+    emit_download_progress(&app, "starting", 0, 1, None, Some("视频文件".into()));
     let template = title
         .filter(|value| !value.trim().is_empty())
         .map(|value| directory.join(format!("{} [%(id)s].%(ext)s", safe_file_name(&value))))
         .unwrap_or_else(|| directory.join("%(title).120B [%(id)s].%(ext)s"));
-    let output = Command::new("yt-dlp")
+    let mut command = Command::new("yt-dlp");
+    command
         .args(["--no-playlist", "--windows-filenames", "-f", quality_format(quality.as_deref()), "--merge-output-format", "mp4", "-o"])
         .arg(&template)
-        .arg(&url)
+        .arg(&url);
+    hide_console(&mut command);
+    let output = command
         .output()
         .map_err(|_| "未找到 yt-dlp，请先安装并将它加入 PATH".to_string())?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
+    emit_download_progress(&app, "completed", 1, 1, Some(100.0), Some("视频文件".into()));
     Ok(directory.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
-async fn download_record_video(url: String, title: String, directory: Option<String>) -> Result<String, String> {
+async fn download_record_video(
+    app: tauri::AppHandle,
+    url: String,
+    title: String,
+    directory: Option<String>,
+) -> Result<String, String> {
     validate_url(&url)?;
     let directory = resolve_download_directory(directory, default_download_directory())?;
+    emit_download_progress(&app, "starting", 0, 1, None, Some("视频文件".into()));
     let extension = if url.split('?').next().unwrap_or_default().to_ascii_lowercase().ends_with(".mov") {
         "mov"
     } else {
         "mp4"
     };
     let file_path = available_file_path(&directory, &safe_file_name(&title), extension);
-    let output = Command::new("curl.exe")
+    let mut command = Command::new("curl.exe");
+    command
         .args([
             "--location", "--fail", "--silent", "--show-error",
             "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15",
@@ -216,18 +485,26 @@ async fn download_record_video(url: String, title: String, directory: Option<Str
             "--output",
         ])
         .arg(&file_path)
-        .arg(&url)
+        .arg(&url);
+    hide_console(&mut command);
+    let output = command
         .output()
         .map_err(|_| "系统未找到 curl.exe，无法下载视频".to_string())?;
     if !output.status.success() {
         let _ = fs::remove_file(&file_path);
         return Err(format!("视频下载失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
     }
+    emit_download_progress(&app, "completed", 1, 1, Some(100.0), Some("视频文件".into()));
     Ok(directory.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
-async fn download_files(files: Vec<DownloadFile>, title: String, directory: Option<String>) -> Result<String, String> {
+async fn download_files(
+    app: tauri::AppHandle,
+    files: Vec<DownloadFile>,
+    title: String,
+    directory: Option<String>,
+) -> Result<String, String> {
     if files.is_empty() {
         return Err("没有可下载的媒体文件".into());
     }
@@ -244,32 +521,52 @@ async fn download_files(files: Vec<DownloadFile>, title: String, directory: Opti
     )?;
     let directory = root_directory.join(safe_file_name(&title));
     fs::create_dir_all(&directory).map_err(|error| format!("创建图片目录失败：{error}"))?;
+    emit_download_progress(&app, "starting", 0, files.len(), None, None);
 
     for (index, file) in files.iter().enumerate() {
-        let extension = image_extension(&file.url);
+        let animated = file.kind.as_deref() == Some("gif");
+        let extension = if animated { "gif" } else { image_extension(&file.url) };
         let default_label = format!("{:02}", index + 1);
         let label = file.label.as_deref().unwrap_or(&default_label);
         let file_path = available_file_path(&directory, &safe_file_name(label), extension);
-        let output = Command::new("curl.exe")
-            .args([
-                "--location", "--fail", "--silent", "--show-error",
-                "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15",
-                "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
-                "--output",
-            ])
-            .arg(&file_path)
-            .arg(&file.url)
-            .output()
-            .map_err(|_| "系统未找到 curl.exe，无法下载图片".to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "第 {} 个媒体文件下载失败：{}",
-                index + 1,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+        if animated {
+            download_live_gif(&file.url, file.poster.as_deref(), &file_path).map_err(|error| {
+                format!("第 {} 个动图保存失败：{error}", index + 1)
+            })?;
+        } else {
+            let mut command = Command::new("curl.exe");
+            command
+                .args([
+                    "--location", "--fail", "--silent", "--show-error",
+                    "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15",
+                    "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+                    "--output",
+                ])
+                .arg(&file_path)
+                .arg(&file.url);
+            hide_console(&mut command);
+            let output = command
+                .output()
+                .map_err(|_| "系统未找到 curl.exe，无法下载图片".to_string())?;
+            if !output.status.success() {
+                return Err(format!(
+                    "第 {} 个媒体文件下载失败：{}",
+                    index + 1,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
         }
+        emit_download_progress(
+            &app,
+            "downloading",
+            index + 1,
+            files.len(),
+            Some(100.0),
+            Some(label.to_string()),
+        );
     }
 
+    emit_download_progress(&app, "completed", files.len(), files.len(), Some(100.0), None);
     Ok(directory.to_string_lossy().into_owned())
 }
 
@@ -284,6 +581,7 @@ pub fn run() {
             get_download_directory,
             choose_download_directory,
             open_directory,
+            open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipFetch");

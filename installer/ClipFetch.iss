@@ -1,5 +1,7 @@
 #define MyAppName "ClipFetch"
-#define MyAppVersion "0.1.1"
+#ifndef MyAppVersion
+#define MyAppVersion "1.1.4"
+#endif
 #define MyAppPublisher "QStudio"
 #define MyAppExeName "clipfetch.exe"
 #define ProjectRoot SourcePath + "\.."

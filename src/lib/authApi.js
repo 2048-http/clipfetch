@@ -1,6 +1,7 @@
 const DEFAULT_API_BASE_URL = 'https://xiaofi.cn/Q-api'
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL).replace(/\/$/, '')
+const QR_LOGIN_API_BASE_URL = `${new URL(API_BASE_URL).origin}/web/api`
 
 export function normalizeAvatarUrl(value) {
   const avatarUrl = typeof value === 'string' ? value.trim() : ''
@@ -33,6 +34,41 @@ function mapAuthUser(user) {
     vipExpire: user.vip_expire || user.vip_expire_time || null,
     qqOpenId: user.qq_openid || '',
     qqNickname: user.qq_nickname || '',
+  }
+}
+
+async function requestQrLogin(endpoint, options) {
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 12000)
+  try {
+    const response = await fetch(`${QR_LOGIN_API_BASE_URL}/${endpoint}`, { ...options, signal: controller.signal })
+    const data = await response.json().catch(() => { throw new AuthApiError('扫码登录服务返回了无法识别的数据') })
+    if (!response.ok || !data.success) throw new AuthApiError(data.message || '扫码登录服务异常')
+    return data
+  } catch (error) {
+    if (error instanceof AuthApiError) throw error
+    if (error?.name === 'AbortError') throw new AuthApiError('连接扫码登录服务超时')
+    throw new AuthApiError('无法连接扫码登录服务，请稍后重试')
+  } finally {
+    window.clearTimeout(timeout)
+  }
+}
+
+export async function createQrLoginSession() {
+  const data = await requestQrLogin('qr_login_generate.php', { method: 'POST' })
+  if (!data.data?.token || !data.data?.qrcode_content) throw new AuthApiError('扫码登录服务返回数据不完整')
+  return {
+    token: data.data.token,
+    content: data.data.qrcode_content,
+    expiresIn: Number(data.data.expires_in) || 300,
+  }
+}
+
+export async function checkQrLoginSession(token) {
+  const data = await requestQrLogin(`qr_login_check.php?token=${encodeURIComponent(token)}`)
+  return {
+    status: data.status,
+    user: data.status === 'confirmed' && data.user ? { ...mapAuthUser(data.user), sessionToken: data.token || '' } : null,
   }
 }
 

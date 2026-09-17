@@ -5,7 +5,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   downloadDirectory: '',
   videoQuality: 'best',
   filenameStyle: 'title',
-  openAfterDownload: false,
+  openAfterDownload: true,
   autoClipboard: true,
   showRecentRecords: true,
   autoplayMotion: true,

@@ -1,20 +1,25 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { siBilibili, siKuaishou, siTiktok, siXiaohongshu } from 'simple-icons'
 import 'altcha/i18n/zh-cn'
 import 'altcha'
-import { API_BASE_URL, loginWithPassword, normalizeAvatarUrl, registerWithVerification, sendLoginCode, sendRegisterCode } from './lib/authApi'
+import QRCode from 'qrcode'
+import wxpayQRCode from '../wxpay_qrcode.png'
+import { API_BASE_URL, checkQrLoginSession, createQrLoginSession, loginWithPassword, normalizeAvatarUrl, registerWithVerification, sendLoginCode, sendRegisterCode } from './lib/authApi'
 import { getAccountProfile } from './lib/accountApi'
 import { deleteParseRecord, getParseRecord, getParseRecords } from './lib/parseRecordsApi'
 import { addFavorite, checkFavoriteIds, getFavorites, removeFavorite } from './lib/favoritesApi'
 import { extractShareUrl, getParseEngines, parseVideoLink } from './lib/videoParseApi'
+import { cancelVipOrder, createAlipayPayment, createVipOrder, getVipInfo, getVipPlans, getVipRecords, notifyWechatPaid, purchaseVipWithPoints, queryAlipayPayment } from './lib/vipApi'
 import { LAST_PAGE_STORAGE_KEY, formatDownloadTitle, readSettings, resetSettings, writeSettings } from './lib/settings'
+import { APP_BUILD_NUMBER, APP_VERSION, checkForUpdates } from './lib/updateApi'
 import {
   AlertCircle, ArrowRight, CalendarDays, Check, CheckCircle2, ChevronLeft, ChevronRight, ClipboardPaste, Clock3, Copy,
   Clipboard, Download, FileText, FileVideo2, FolderDown, FolderOpen, Gauge, Heart, History, Home, Images, Info, Link2, ListVideo, Maximize2, Monitor, MoreHorizontal,
   Pause, Play, RefreshCw, RotateCcw, Settings, ShieldCheck, Sparkles, Video, Volume2, VolumeX, X, Eye, EyeOff, Zap,
-  KeyRound, LockKeyhole, LogOut, Mail, MousePointerClick, Smartphone, Trash2, UserRound,
+  KeyRound, LockKeyhole, LogOut, Mail, MousePointerClick, QrCode, Smartphone, Trash2, UserRound,
 } from 'lucide-react'
 import './App.css'
 
@@ -22,6 +27,7 @@ const navigation = [
   { id: 'home', label: '解析', icon: Home },
   { id: 'history', label: '解析记录', icon: History },
   { id: 'favorites', label: '收藏', icon: Heart },
+  { id: 'vip', label: '会员中心', icon: Sparkles },
 ]
 
 const AUTH_STORAGE_KEY = 'clipfetch.auth.user'
@@ -283,6 +289,90 @@ function AccountProfileModal({ profile, loading, error, onClose, onRetry }) {
   )
 }
 
+function DownloadProgressModal({ progress, onClose }) {
+  if (!progress) return null
+  const failed = progress.phase === 'error'
+  const completed = progress.phase === 'completed'
+  const hasPercent = Number.isFinite(progress.percent)
+  const total = Math.max(1, Number(progress.total) || 1)
+  const current = Math.min(total, Math.max(0, Number(progress.current) || 0))
+  const percent = hasPercent
+    ? Math.min(100, Math.max(0, ((current + Number(progress.percent) / 100) / total) * 100))
+    : Math.min(99, (current / total) * 100)
+  const title = failed ? '下载失败' : completed ? '下载完成' : '正在下载文件'
+  const status = failed
+    ? progress.message || '下载过程中发生错误'
+    : completed
+      ? '文件已经保存到本机下载目录'
+      : progress.fileName
+        ? `正在保存：${progress.fileName}`
+        : '正在连接媒体地址，请稍候…'
+
+  return (
+    <div className="download-progress-backdrop" role="presentation">
+      <section className={`download-progress-dialog ${failed ? 'is-error' : ''}`} role="dialog" aria-modal="true" aria-labelledby="download-progress-title">
+        <div className="download-progress-header">
+          <span className={`download-progress-icon ${completed ? 'is-complete' : failed ? 'is-error' : ''}`}>
+            {completed ? <CheckCircle2 size={21} /> : failed ? <X size={21} /> : <Download size={21} />}
+          </span>
+          <div>
+            <h2 id="download-progress-title">{title}</h2>
+            <p>{progress.title || '媒体文件'}</p>
+          </div>
+          {(completed || failed) && <button className="download-progress-close" type="button" aria-label="关闭" onClick={onClose}><X size={17} /></button>}
+        </div>
+        <div className="download-progress-status"><span>{status}</span>{hasPercent && !failed && <strong>{Math.round(percent)}%</strong>}</div>
+        <div className={`download-progress-track ${hasPercent && !failed ? 'is-determinate' : ''} ${completed ? 'is-complete' : ''}`} aria-label={hasPercent ? `下载进度 ${Math.round(percent)}%` : '下载进行中'}>
+          <span style={hasPercent && !failed ? { width: `${completed ? 100 : percent}%` } : undefined} />
+        </div>
+        <div className="download-progress-footer">
+          {failed ? <span>请检查网络后重试</span> : completed ? <span>可以继续使用软件</span> : <span>下载过程中请保持软件运行</span>}
+          {completed && <button type="button" onClick={onClose}>完成</button>}
+          {failed && <button type="button" onClick={onClose}>关闭</button>}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+function formatUpdateSize(bytes) {
+  const value = Number(bytes)
+  if (!Number.isFinite(value) || value <= 0) return ''
+  if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`
+  return `${(value / 1024 / 1024).toFixed(1)} MB`
+}
+
+function UpdateDialog({ update, action, onLater, onDownload }) {
+  if (!update) return null
+  const isForce = Boolean(update.isForce)
+  const hasDownload = Boolean(update.downloadUrl)
+  const updateLines = update.updateContent.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+
+  return (
+    <div className="update-backdrop" role="presentation" onMouseDown={(event) => { if (!isForce && event.target === event.currentTarget) onLater() }}>
+      <section className="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-dialog-title" aria-describedby="update-dialog-description">
+        <div className="update-dialog-header">
+          <span className="update-dialog-icon"><RefreshCw size={21} /></span>
+          <div><span className="update-dialog-kicker">ClipFetch Windows 版本更新</span><h2 id="update-dialog-title">发现新版本 v{update.versionName || update.versionCode}</h2></div>
+          {!isForce && <button className="update-dialog-close" type="button" aria-label="稍后再说" onClick={onLater}><X size={17} /></button>}
+        </div>
+        <p className="update-dialog-intro" id="update-dialog-description">ClipFetch 已发布新的 Windows 正式版。当前版本 v{APP_VERSION}（构建 {APP_BUILD_NUMBER}），建议及时更新以获得最新功能和稳定性改进。</p>
+        <div className="update-dialog-meta"><span>最新版本 v{update.versionName || update.versionCode}</span><span>构建号 {update.versionCode}</span>{formatUpdateSize(update.fileSize) && <span>安装包 {formatUpdateSize(update.fileSize)}</span>}</div>
+        <div className="update-dialog-content">
+          <strong>本次更新</strong>
+          {updateLines.length ? <ul>{updateLines.map((line, index) => <li key={`${line}-${index}`}>{line.replace(/^[•·*-]\s*/, '')}</li>)}</ul> : <p>本次版本包含功能优化、稳定性改进和问题修复。</p>}
+        </div>
+        {action && <div className={`update-dialog-action is-${action.type}`} role={action.type === 'error' ? 'alert' : 'status'}>{action.type === 'error' ? <AlertCircle size={14} /> : <CheckCircle2 size={14} />}{action.text}</div>}
+        <div className="update-dialog-footer">
+          {!isForce && <button className="update-dialog-later" type="button" onClick={onLater}>稍后再说</button>}
+          <button className="update-dialog-download" type="button" disabled={!hasDownload} onClick={onDownload}><Download size={15} />{hasDownload ? '前往下载并安装' : '暂时没有下载地址'}</button>
+        </div>
+        {isForce && <small className="update-dialog-force-tip">这是必须更新的版本，点击“前往下载并安装”后将打开官方安装包地址。</small>}
+      </section>
+    </div>
+  )
+}
+
 function AuthVisual() {
   return (
     <div className="auth-visual" aria-hidden="true">
@@ -304,6 +394,93 @@ function AuthVisual() {
 function PasswordField({ label, value, onChange, placeholder = '请输入密码', autoComplete = 'current-password' }) {
   const [visible, setVisible] = useState(false)
   return <label className="auth-field"><span>{label}</span><div><LockKeyhole size={17} /><input type={visible ? 'text' : 'password'} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} autoComplete={autoComplete} /><button type="button" aria-label={visible ? '隐藏密码' : '显示密码'} onClick={() => setVisible((shown) => !shown)}>{visible ? <EyeOff size={17} /> : <Eye size={17} />}</button></div></label>
+}
+
+function QrLoginPanel({ onAuthenticated }) {
+  const [qrData, setQrData] = useState('')
+  const [remaining, setRemaining] = useState(300)
+  const [revision, setRevision] = useState(0)
+  const [loadError, setLoadError] = useState('')
+  const [status, setStatus] = useState('loading')
+
+  useEffect(() => {
+    let active = true
+    let countdownTimer
+    let pollTimer
+
+    const start = async () => {
+      try {
+        const session = await createQrLoginSession()
+        if (!active) return
+        setRemaining(session.expiresIn)
+        const expiresAt = Date.now() + session.expiresIn * 1000
+        const data = await QRCode.toDataURL(session.content, {
+          width: 260,
+          margin: 2,
+          errorCorrectionLevel: 'H',
+          color: { dark: '#17263b', light: '#ffffff' },
+        })
+        if (!active) return
+        setQrData(data)
+        setStatus('pending')
+        countdownTimer = window.setInterval(() => setRemaining(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))), 1000)
+
+        const poll = async () => {
+          try {
+            const result = await checkQrLoginSession(session.token)
+            if (!active) return
+            setStatus(result.status)
+            if (result.status === 'confirmed' && result.user) { onAuthenticated(result.user, true); return }
+            if (['expired', 'cancelled'].includes(result.status)) return
+            pollTimer = window.setTimeout(poll, 1500)
+          } catch (requestError) {
+            if (!active) return
+            setLoadError(requestError instanceof Error ? requestError.message : '扫码登录服务异常')
+            setStatus('error')
+          }
+        }
+        pollTimer = window.setTimeout(poll, 1000)
+      } catch (requestError) {
+        if (!active) return
+        setLoadError(requestError instanceof Error ? requestError.message : '二维码生成失败，请重试')
+        setStatus('error')
+      }
+    }
+
+    start()
+    return () => { active = false; window.clearInterval(countdownTimer); window.clearTimeout(pollTimer) }
+  }, [revision, onAuthenticated])
+
+  const refresh = () => {
+    setQrData('')
+    setLoadError('')
+    setRemaining(300)
+    setStatus('loading')
+    setRevision((value) => value + 1)
+  }
+
+  const expired = remaining === 0 || ['expired', 'cancelled'].includes(status)
+
+  return (
+    <section className="qr-login-panel" aria-labelledby="qr-login-title">
+      <div className={`qr-login-code ${qrData ? 'is-ready' : ''}`}>
+        <span className="qr-corner corner-top-left" /><span className="qr-corner corner-top-right" />
+        <span className="qr-corner corner-bottom-left" /><span className="qr-corner corner-bottom-right" />
+        {qrData && <img src={qrData} alt="ClipFetch 扫码登录二维码" />}
+        {!qrData && !loadError && <span className="qr-loading"><span className="spinner dark" />正在生成</span>}
+        {!expired && qrData && <span className="qr-scan-line" aria-hidden="true" />}
+        {expired && <button className="qr-expired" type="button" onClick={refresh}><RefreshCw size={22} /><strong>二维码已失效</strong><small>点击刷新</small></button>}
+      </div>
+      <div className="qr-login-copy">
+        <span className="qr-login-icon"><Smartphone size={19} /></span>
+        <div><strong id="qr-login-title">使用清影 App 扫码</strong><p>打开清影 App，在“我的”中选择扫码登录</p></div>
+      </div>
+      <div className="qr-login-status" aria-live="polite">
+        {loadError ? <span className="is-error">{loadError}</span> : status === 'scanned' ? <><i />已扫码，请在手机端确认</> : !expired ? <><i />等待扫码 <small>{remaining}s</small></> : <span>请刷新二维码</span>}
+        <button type="button" onClick={refresh} aria-label="刷新二维码"><RefreshCw size={14} />刷新</button>
+      </div>
+    </section>
+  )
 }
 
 function LegalDocumentModal({ documentType, onClose }) {
@@ -430,7 +607,7 @@ function AuthScreen({ onAuthenticated }) {
   const loginIdentifier = loginMethod === 'username' ? account.trim() : loginMethod === 'phone' ? phone.trim() : email.trim()
   const verificationMethod = mode === 'register' ? registerMethod : loginMethod
   const verificationIdentifier = verificationMethod === 'phone' ? phone.trim() : email.trim()
-  const needsVerification = mode === 'register' || (mode === 'login' && loginMethod !== 'username')
+  const needsVerification = mode === 'register' || (mode === 'login' && ['phone', 'email'].includes(loginMethod))
 
   const requestVerificationCode = async () => {
     setError(''); setCodeNotice('')
@@ -517,12 +694,14 @@ function AuthScreen({ onAuthenticated }) {
                   <button className={loginMethod === 'username' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'username'} onClick={() => switchLoginMethod('username')}><UserRound size={15} />账号</button>
                   <button className={loginMethod === 'phone' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'phone'} onClick={() => switchLoginMethod('phone')}><Smartphone size={15} />手机号</button>
                   <button className={loginMethod === 'email' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'email'} onClick={() => switchLoginMethod('email')}><Mail size={15} />邮箱</button>
+                  <button className={loginMethod === 'qr' ? 'is-active' : ''} type="button" role="tab" aria-selected={loginMethod === 'qr'} onClick={() => switchLoginMethod('qr')}><QrCode size={15} />扫码</button>
                 </div>}
                 {mode === 'register' && <div className="login-method-tabs is-register" data-active={registerMethod} role="tablist" aria-label="注册方式">
                   <button className={registerMethod === 'phone' ? 'is-active' : ''} type="button" role="tab" aria-selected={registerMethod === 'phone'} onClick={() => switchRegisterMethod('phone')}><Smartphone size={15} />手机号注册</button>
                   <button className={registerMethod === 'email' ? 'is-active' : ''} type="button" role="tab" aria-selected={registerMethod === 'email'} onClick={() => switchRegisterMethod('email')}><Mail size={15} />邮箱注册</button>
                 </div>}
                 <div className="auth-form-content" key={`${mode}-${mode === 'login' ? loginMethod : mode === 'register' ? registerMethod : 'default'}`}>
+                {mode === 'login' && loginMethod === 'qr' && <QrLoginPanel onAuthenticated={onAuthenticated} />}
                 {mode === 'register' && <div className="auth-register-row">
                   <label className="auth-field"><span>用户名</span><div><UserRound size={17} /><input value={name} maxLength={30} onChange={(event) => setName(event.target.value)} placeholder="2–30 个字符" autoComplete="username" /></div></label>
                   {registerMethod === 'phone' ? <label className="auth-field"><span>手机号</span><div><Smartphone size={17} /><input type="tel" inputMode="numeric" maxLength={11} value={phone} onChange={(event) => setPhone(event.target.value.replace(/\D/g, '').slice(0, 11))} placeholder="11 位手机号" autoComplete="tel" /></div></label> : <label className="auth-field"><span>邮箱</span><div><Mail size={17} /><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="name@example.com" autoComplete="email" /></div></label>}
@@ -535,15 +714,15 @@ function AuthScreen({ onAuthenticated }) {
                   <label className="auth-field auth-code-field"><span>{verificationMethod === 'phone' ? '短信验证码' : '邮箱验证码'}</span><div><KeyRound size={17} /><input inputMode="numeric" maxLength={6} value={loginCode} onChange={(event) => setLoginCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="请输入 6 位验证码" autoComplete="one-time-code" /><button className="send-code-button" type="button" disabled={codeSending || codeCountdown > 0 || !humanPayload} onClick={requestVerificationCode}>{codeSending ? '发送中…' : codeCountdown > 0 ? `${codeCountdown}s 后重发` : '获取验证码'}</button></div></label>
                   {codeNotice && <div className="auth-code-notice" role="status"><CheckCircle2 size={15} />{codeNotice}</div>}
                 </>}
-                {mode === 'register' ? <div className="auth-register-row"><PasswordField label="密码" value={password} onChange={setPassword} placeholder="至少 6 个字符" autoComplete="new-password" /><PasswordField label="确认密码" value={confirmPassword} onChange={setConfirmPassword} placeholder="再次输入密码" autoComplete="new-password" /></div> : mode !== 'forgot' && <PasswordField label="密码" value={password} onChange={setPassword} placeholder="请输入密码" autoComplete="current-password" />}
-                {mode === 'login' && <div className="auth-options"><label><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} /><span>保持登录</span></label><button type="button" onClick={() => switchMode('forgot')}>忘记密码？</button></div>}
+                {mode === 'register' ? <div className="auth-register-row"><PasswordField label="密码" value={password} onChange={setPassword} placeholder="至少 6 个字符" autoComplete="new-password" /><PasswordField label="确认密码" value={confirmPassword} onChange={setConfirmPassword} placeholder="再次输入密码" autoComplete="new-password" /></div> : mode !== 'forgot' && loginMethod !== 'qr' && <PasswordField label="密码" value={password} onChange={setPassword} placeholder="请输入密码" autoComplete="current-password" />}
+                {mode === 'login' && loginMethod !== 'qr' && <div className="auth-options"><label><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} /><span>保持登录</span></label><button type="button" onClick={() => switchMode('forgot')}>忘记密码？</button></div>}
                 {mode === 'register' && <label className="auth-agreement"><input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} /><span>我已阅读并同意 <button type="button" onClick={(event) => { event.preventDefault(); setLegalDocument('terms') }}>服务条款</button> 和 <button type="button" onClick={(event) => { event.preventDefault(); setLegalDocument('privacy') }}>隐私政策</button></span></label>}
                 {error && <div className="auth-error" role="alert"><X size={14} />{error}</div>}
-                <button className="auth-submit" type="submit" disabled={loading}>{loading ? <><span className="spinner" />请稍候…</> : <>{mode === 'login' ? '登录' : mode === 'register' ? '创建账户' : '发送重置邮件'}<ArrowRight size={17} /></>}</button>
+                {(mode !== 'login' || loginMethod !== 'qr') && <button className="auth-submit" type="submit" disabled={loading}>{loading ? <><span className="spinner" />请稍候…</> : <>{mode === 'login' ? '登录' : mode === 'register' ? '创建账户' : '发送重置邮件'}<ArrowRight size={17} /></>}</button>}
                 {mode === 'forgot' && <button className="auth-back" type="button" onClick={() => switchMode('login')}><ChevronRight size={15} />返回登录</button>}
                 </div>
               </form>
-              <div className="auth-security"><ShieldCheck size={14} />密码经过加密传输，ClipFetch 不会保存明文密码</div>
+              <div className="auth-security"><ShieldCheck size={14} />{mode === 'login' && loginMethod === 'qr' ? '二维码仅用于本次登录，5 分钟后自动失效' : '密码经过加密传输，ClipFetch 不会保存明文密码'}</div>
             </>
           )}
         </div>
@@ -564,7 +743,7 @@ function App() {
   const [accountProfileError, setAccountProfileError] = useState('')
   const [active, setActive] = useState(() => {
     const savedPage = window.localStorage.getItem(LAST_PAGE_STORAGE_KEY)
-    return settings.rememberLastPage && ['home', 'history', 'favorites', 'settings'].includes(savedPage) ? savedPage : 'home'
+    return settings.rememberLastPage && ['home', 'history', 'favorites', 'vip', 'settings'].includes(savedPage) ? savedPage : 'home'
   })
   const [url, setUrl] = useState('')
   const [result, setResult] = useState(null)
@@ -578,6 +757,10 @@ function App() {
   const [parseEnginesRefreshKey, setParseEnginesRefreshKey] = useState(0)
   const [engineDialogOpen, setEngineDialogOpen] = useState(false)
   const [resultAction, setResultAction] = useState(null)
+  const [downloadProgress, setDownloadProgress] = useState(null)
+  const [updateInfo, setUpdateInfo] = useState(null)
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateAction, setUpdateAction] = useState(null)
   const [favoriteIds, setFavoriteIds] = useState([])
   const [favoriteItems, setFavoriteItems] = useState([])
   const [favoritesLoading, setFavoritesLoading] = useState(Boolean(user))
@@ -605,6 +788,24 @@ function App() {
   const parseControllerRef = useRef(null)
   const accountProfileControllerRef = useRef(null)
   const lastClipboardLinkRef = useRef('')
+  const updateAutoCheckRef = useRef(false)
+
+  useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return undefined
+    let active = true
+    let unlisten
+    listen('download-progress', (event) => {
+      if (!active || !event?.payload) return
+      setDownloadProgress((current) => current ? { ...current, ...event.payload } : current)
+    }).then((cleanup) => {
+      if (active) unlisten = cleanup
+      else cleanup()
+    })
+    return () => {
+      active = false
+      if (unlisten) unlisten()
+    }
+  }, [])
 
   const selectedPlatform = useMemo(() => detectPlatform(url), [url])
   const activeParseEngine = parseEngines.find((engine) => engine.key === parseEngine)
@@ -621,6 +822,51 @@ function App() {
     setParseEnginesError('')
     setParseEnginesRefreshKey((key) => key + 1)
   }
+
+  const checkUpdates = async ({ interactive = false, signal } = {}) => {
+    setUpdateChecking(true)
+    if (interactive) setUpdateAction(null)
+    try {
+      const update = await checkForUpdates({ signal, userId: user?.id })
+      setUpdateInfo(update.hasUpdate ? update : null)
+      return update
+    } catch (error) {
+      if (interactive) throw error
+      return null
+    } finally {
+      setUpdateChecking(false)
+    }
+  }
+
+  const openUpdateDownload = async () => {
+    if (!updateInfo?.downloadUrl) {
+      setUpdateAction({ type: 'error', text: '服务器暂未提供可用的安装包地址' })
+      return
+    }
+    try {
+      if ('__TAURI_INTERNALS__' in window) await invoke('open_url', { url: updateInfo.downloadUrl })
+      else window.open(updateInfo.downloadUrl, '_blank', 'noopener,noreferrer')
+      setUpdateAction({ type: 'success', text: '已打开官方安装包下载地址，请下载后运行安装程序' })
+    } catch (error) {
+      setUpdateAction({ type: 'error', text: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  useEffect(() => {
+    if (!user?.id) {
+      updateAutoCheckRef.current = false
+      return undefined
+    }
+    if (updateAutoCheckRef.current) return undefined
+    updateAutoCheckRef.current = true
+    const controller = new AbortController()
+    setUpdateChecking(true)
+    checkForUpdates({ signal: controller.signal, userId: user.id })
+      .then((update) => setUpdateInfo(update.hasUpdate ? update : null))
+      .catch(() => {})
+      .finally(() => setUpdateChecking(false))
+    return () => controller.abort()
+  }, [user?.id])
 
   const loadAccountProfile = async () => {
     accountProfileControllerRef.current?.abort()
@@ -654,6 +900,16 @@ function App() {
     setAccountProfile({ ...user })
     setAccountProfileOpen(true)
     loadAccountProfile()
+  }
+
+  const refreshAuthenticatedUser = async () => {
+    if (!user?.id) return
+    const profile = await getAccountProfile(user.id)
+    const nextUser = { ...user, ...profile }
+    const localValue = window.localStorage.getItem(AUTH_STORAGE_KEY)
+    const storage = localValue !== null ? window.localStorage : window.sessionStorage
+    storage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextUser))
+    setUser(nextUser)
   }
 
   const closeAccountProfile = () => {
@@ -886,34 +1142,45 @@ function App() {
   const downloadRecord = async (record, selection = {}, setAction = setRecordAction) => {
     if (!record) return
     setAction({ type: 'loading', text: '正在保存媒体文件…' })
+    const downloadTitle = formatDownloadTitle(record, settings.filenameStyle)
+    setDownloadProgress({ phase: 'starting', current: 0, total: 1, percent: null, fileName: null, title: downloadTitle })
     try {
       if (!('__TAURI_INTERNALS__' in window)) throw new Error('请在 Windows 客户端中下载文件')
       const directories = []
       let fileCount = 0
-      const downloadTitle = formatDownloadTitle(record, settings.filenameStyle)
       const downloadDirectory = settings.downloadDirectory || null
       if (record.mediaType === 'image') {
         const imageUrls = record.images?.length ? record.images : [record.thumbnail].filter(Boolean)
         const liveVideos = record.liveVideos || []
         const selectedIndexes = new Set(Array.isArray(selection.indexes) ? selection.indexes : imageUrls.map((_, index) => index))
         const selectedImageUrls = imageUrls.filter((_, index) => selectedIndexes.has(index))
-        const selectedLiveVideos = liveVideos.filter((_, index) => selectedIndexes.has(index))
+        const selectedLiveGifs = imageUrls
+          .map((posterUrl, index) => ({ videoUrl: liveVideos[index], posterUrl }))
+          .filter((item, index) => selectedIndexes.has(index) && Boolean(item.videoUrl))
         const selectedLivePhotoUrls = imageUrls.filter((_, index) => selectedIndexes.has(index) && Boolean(liveVideos[index]))
         const mediaFiles = []
-        const appendFiles = (urls, label) => urls.filter(Boolean).forEach((mediaUrl, index) => {
+        const appendFiles = (urls, label, kind = undefined) => urls.filter(Boolean).forEach((mediaUrl, index) => {
           const resolvedLabel = typeof label === 'function' ? label(mediaUrl) : label
-          mediaFiles.push({ url: mediaUrl, label: `${resolvedLabel}-${String(index + 1).padStart(2, '0')}` })
+          mediaFiles.push({ url: mediaUrl, label: `${resolvedLabel}-${String(index + 1).padStart(2, '0')}`, ...(kind ? { kind } : {}) })
+        })
+        const appendLiveGifs = (items) => items.forEach((item, index) => {
+          mediaFiles.push({
+            url: item.videoUrl,
+            poster: item.posterUrl,
+            label: `动图-${String(index + 1).padStart(2, '0')}`,
+            kind: 'gif',
+          })
         })
 
         if (selection.all) {
           appendFiles(selectedImageUrls, (mediaUrl) => isLikelyVideoUrl(mediaUrl) ? '视频片段' : '图片')
-          appendFiles(selectedLiveVideos, '动图视频')
+          appendLiveGifs(selectedLiveGifs)
           if (record.thumbnail) mediaFiles.push({ url: record.thumbnail, label: '封面' })
         }
         else {
           if (selection.images) appendFiles(selectedImageUrls, (mediaUrl) => isLikelyVideoUrl(mediaUrl) ? '视频片段' : '图片')
           if (selection.livePhotos) appendFiles(selectedLivePhotoUrls, '动图照片')
-          if (selection.liveVideos) appendFiles(selectedLiveVideos, '动图视频')
+          if (selection.liveVideos) appendLiveGifs(selectedLiveGifs)
           if (selection.cover && record.thumbnail) mediaFiles.push({ url: record.thumbnail, label: '封面' })
         }
 
@@ -922,36 +1189,43 @@ function App() {
         fileCount += mediaFiles.length
       } else {
         const mediaUrl = record.downloadUrl || record.videoUrl || record.liveVideoUrl || record.sourceUrl
-        const tasks = []
         if (selection.video) {
           if (!mediaUrl) throw new Error('这条记录没有可下载的视频地址')
           const hasDirectMediaUrl = Boolean(record.downloadUrl || record.videoUrl || record.liveVideoUrl)
-          tasks.push(hasDirectMediaUrl
+          directories.push(await (hasDirectMediaUrl
             ? invoke('download_record_video', { url: mediaUrl, title: downloadTitle, directory: downloadDirectory })
-            : invoke('download_video', { url: mediaUrl, title: downloadTitle, directory: downloadDirectory, quality: settings.videoQuality }))
+            : invoke('download_video', { url: mediaUrl, title: downloadTitle, directory: downloadDirectory, quality: settings.videoQuality })))
           fileCount += 1
         }
         if (selection.cover) {
           if (!record.thumbnail) throw new Error('这条记录没有可下载的视频封面')
-          tasks.push(invoke('download_files', { files: [{ url: record.thumbnail, label: '视频封面' }], title: `${downloadTitle} - 视频封面`, directory: downloadDirectory }))
+          directories.push(await invoke('download_files', { files: [{ url: record.thumbnail, label: '视频封面' }], title: `${downloadTitle} - 视频封面`, directory: downloadDirectory }))
           fileCount += 1
         }
-        if (!tasks.length) throw new Error('请至少选择一项可保存的内容')
-        directories.push(...await Promise.all(tasks))
+        if (!fileCount) throw new Error('请至少选择一项可保存的内容')
       }
       const savedDirectories = [...new Set(directories)].join('、')
       let openDirectoryFailed = false
+      let openDirectoryError = ''
       if (settings.openAfterDownload && directories[0]) {
         try {
           await invoke('open_directory', { path: directories[0] })
-        } catch {
+        } catch (error) {
           openDirectoryFailed = true
+          openDirectoryError = error instanceof Error ? error.message : String(error)
         }
       }
-      setAction({ type: 'success', text: `已保存 ${fileCount} 个文件到 ${savedDirectories}${openDirectoryFailed ? '，但未能自动打开目录' : ''}` })
+      const openDirectoryMessage = openDirectoryFailed
+        ? `，但未能自动打开目录${openDirectoryError ? `：${openDirectoryError}` : ''}`
+        : ''
+      setAction({ type: 'success', text: `已保存 ${fileCount} 个文件到 ${savedDirectories}${openDirectoryMessage}` })
+      setDownloadProgress((current) => current ? { ...current, phase: 'completed', current: current.total, total: current.total, percent: 100 } : current)
+      window.setTimeout(() => setDownloadProgress((current) => current?.phase === 'completed' ? null : current), 1400)
       return true
     } catch (error) {
-      setAction({ type: 'error', text: error instanceof Error ? error.message : String(error) })
+      const message = error instanceof Error ? error.message : String(error)
+      setAction({ type: 'error', text: message })
+      setDownloadProgress((current) => current ? { ...current, phase: 'error', message } : current)
       return false
     }
   }
@@ -1252,7 +1526,7 @@ function App() {
 
       <main className="workspace">
         <header className="topbar">
-          <div><h1>{active === 'home' ? '视频解析' : active === 'history' ? '解析记录' : active === 'record' ? '记录详情' : active === 'favorites' ? '我的收藏' : '应用设置'}</h1><p>{active === 'home' ? '从分享链接提取清晰、无水印的视频' : active === 'history' ? '查看当前账号最近解析完成的内容' : active === 'record' ? '观看并保存这条记录中的媒体内容' : active === 'favorites' ? '集中查看你保存的视频' : '设置下载与应用行为'}</p></div>
+          <div><h1>{active === 'home' ? '视频解析' : active === 'history' ? '解析记录' : active === 'record' ? '记录详情' : active === 'favorites' ? '我的收藏' : active === 'vip' ? '会员中心' : '应用设置'}</h1><p>{active === 'home' ? '从分享链接提取清晰、无水印的视频' : active === 'history' ? '查看当前账号最近解析完成的内容' : active === 'record' ? '观看并保存这条记录中的媒体内容' : active === 'favorites' ? '集中查看你保存的视频' : active === 'vip' ? '升级会员，解锁更高额度和高清保存能力' : '设置下载与应用行为'}</p></div>
           <div className="topbar-actions"><button className={`engine-status${parseEnginesError ? ' is-error' : ''}`} type="button" aria-haspopup="dialog" aria-expanded={engineDialogOpen} title={parseEnginesError || '点击切换解析接口引擎'} onClick={() => { setEngineDialogOpen(true); if (parseEnginesError) retryParseEngines() }}><span /><div><strong>{parseEnginesError ? '引擎列表加载失败' : '解析服务可用'}</strong><small>{parseEnginesLoading ? '正在读取接口引擎' : activeParseEngine ? `${activeParseEngine.name} · ${activeParseEngine.description}` : '智能路由 · 自动匹配'}</small></div><ChevronRight className="engine-status-chevron" size={14} /></button><button className="account-chip" type="button" aria-label="查看账号全部信息" title="查看账号全部信息" onClick={openAccountProfile}><UserAvatar user={user} /><span className="account-chip-copy"><strong>{user.name}</strong><small>{user.email || `UID ${user.uid}`}</small></span><ChevronRight className="account-chip-arrow" size={15} /></button><button className="topbar-logout" type="button" aria-label="退出登录" title="退出登录" onClick={() => setLogoutConfirmOpen(true)}><LogOut size={17} /></button></div>
         </header>
 
@@ -1294,7 +1568,8 @@ function App() {
         {active === 'history' && <LibraryPage grid title="全部解析记录" description={recordsLoading && !history.length ? '正在同步解析记录…' : `共 ${recordsTotal} 条解析记录`} items={history} loading={recordsLoading} error={recordsError} onRetry={refreshRecords} onOpen={openRecord} onUse={useRecordLink} onDelete={requestDeleteRecord} onFavorite={toggleFavorite} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} page={recordsPage} totalPages={recordsTotalPages} onPageChange={changeRecordsPage} />}
         {active === 'record' && <RecordDetailPage key={recordDetail ? `${recordDetail.id}-${recordDetail.images?.length || 0}-${recordDetail.liveVideos?.length || 0}` : 'record-loading'} record={recordDetail} loading={recordDetailLoading} error={recordDetailError} action={recordAction} onBack={() => setActive('history')} onRetry={() => openRecord(recordDetail)} onDownload={downloadRecord} onCopySource={copyRecordSource} onFavorite={toggleFavorite} isFavorite={recordDetail ? favoriteIds.includes(recordDetail.id) : false} favoritePending={recordDetail ? favoritePendingKeys.includes(favoriteKey(recordDetail)) : false} autoplayMotion={settings.autoplayMotion && !settings.reduceMotion} />}
         {active === 'favorites' && <LibraryPage title="我的收藏" description={favoritesLoading && !favoriteItems.length ? '正在同步收藏…' : `共 ${favoritesTotal} 个收藏`} items={favoriteItems} loading={favoritesLoading} error={favoritesError} onRetry={refreshFavorites} refreshLabel="刷新收藏" onOpen={openRecord} onUse={useRecordLink} onDelete={requestDeleteRecord} onFavorite={toggleFavorite} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} page={favoritesPage} totalPages={favoritesTotalPages} onPageChange={changeFavoritesPage} emptyIcon={Heart} emptyTitle="收藏夹还是空的" emptyText="解析内容后点击收藏按钮，常用内容会同步保存在当前账号下。" emptyAction="去解析视频" onEmptyAction={() => setActive('home')} />}
-        {active === 'settings' && <SettingsPage settings={settings} onChange={updateSettings} onReset={restoreDefaultSettings} />}
+        {active === 'vip' && <VipPage user={user} onRefreshAccount={refreshAuthenticatedUser} />}
+        {active === 'settings' && <SettingsPage settings={settings} onChange={updateSettings} onReset={restoreDefaultSettings} onCheckUpdates={checkUpdates} updateChecking={updateChecking} />}
       </main>
       {favoriteNotice && <div className={`favorite-toast is-${favoriteNotice.type}`} role={favoriteNotice.type === 'error' ? 'alert' : 'status'}>{favoriteNotice.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}<span>{favoriteNotice.text}</span></div>}
       {accountProfileOpen && <AccountProfileModal profile={accountProfile} loading={accountProfileLoading} error={accountProfileError} onClose={closeAccountProfile} onRetry={loadAccountProfile} />}
@@ -1302,6 +1577,8 @@ function App() {
       {exitConfirmDialog}
       {logoutConfirmOpen && <div className="confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLogoutConfirmOpen(false) }}><section className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-dialog-title" aria-describedby="logout-dialog-description"><span className="confirm-dialog-icon"><LogOut size={22} /></span><div className="confirm-dialog-copy"><h2 id="logout-dialog-title">确认退出登录？</h2><p id="logout-dialog-description">退出后将结束当前会话，下次使用需要重新输入账号和密码。</p></div><div className="confirm-dialog-actions"><button className="confirm-cancel" type="button" autoFocus onClick={() => setLogoutConfirmOpen(false)}>取消</button><button className="confirm-danger" type="button" onClick={logout}><LogOut size={15} />确认退出</button></div></section></div>}
       {deleteTarget && <div className="confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDeleteDialog() }}><section className="confirm-dialog delete-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-description"><span className="confirm-dialog-icon is-delete"><Trash2 size={22} /></span><div className="confirm-dialog-copy"><h2 id="delete-dialog-title">删除这条解析记录？</h2><p id="delete-dialog-description">“{deleteTarget.title}”将从解析记录中移除，此操作无法撤销。</p></div>{deleteError && <div className="confirm-error" role="alert"><AlertCircle size={14} />{deleteError}</div>}<div className="confirm-dialog-actions"><button className="confirm-cancel" type="button" autoFocus disabled={deleteLoading} onClick={closeDeleteDialog}>取消</button><button className="confirm-danger" type="button" disabled={deleteLoading} onClick={confirmDeleteRecord}>{deleteLoading ? <><span className="spinner" />正在删除</> : <><Trash2 size={15} />确认删除</>}</button></div></section></div>}
+      <DownloadProgressModal progress={downloadProgress} onClose={() => setDownloadProgress(null)} />
+      <UpdateDialog update={updateInfo} action={updateAction} onLater={() => { setUpdateInfo(null); setUpdateAction(null) }} onDownload={openUpdateDownload} />
     </div>
   )
 }
@@ -1465,7 +1742,8 @@ function ImageGallery({ images, liveVideos, title, selectedIndexes, onToggleInde
 
 function DownloadOptionIcon({ type }) {
   if (type === 'all') return <FolderDown size={18} />
-  if (type === 'liveVideos' || type === 'video') return <FileVideo2 size={18} />
+  if (type === 'liveVideos') return <Zap size={18} />
+  if (type === 'video') return <FileVideo2 size={18} />
   if (type === 'livePhotos') return <Zap size={18} />
   return <Images size={18} />
 }
@@ -1482,7 +1760,7 @@ function DownloadOptionsPanel({ record, images, liveVideos, selectedIndexes, act
   const options = hasLivePhotos ? [
     { id: 'all', label: '保存全部所选素材', description: '照片、动态视频与封面一次保存', available: selectedImageCount > 0, primary: true },
     { id: 'livePhotos', label: '保存为照片', description: `${selectedLiveCount} 张`, available: selectedLiveCount > 0 },
-    { id: 'liveVideos', label: '保存动态视频', description: `${selectedLiveCount} 个`, available: selectedLiveCount > 0 },
+     { id: 'liveVideos', label: '保存为 GIF 动图', description: `${selectedLiveCount} 个`, available: selectedLiveCount > 0 },
     { id: 'cover', label: '保存封面', description: '高清图片', available: hasCover },
   ] : isImageRecord ? [
     { id: 'images', label: hasMixedMedia ? '保存已选媒体' : '保存已选图片', description: hasMixedMedia ? `${selectedImageCount} 项图片或视频` : `${selectedImageCount} 张高清无水印图片`, available: selectedImageCount > 0, primary: true },
@@ -1719,11 +1997,427 @@ function SettingsSelect({ label, value, options, onChange }) {
   )
 }
 
+async function loadVipData(userId, { signal } = {}) {
+  const [nextPlans, nextInfo, nextRecords] = await Promise.all([
+    getVipPlans({ signal }),
+    getVipInfo(userId, { signal }),
+    getVipRecords(userId, { signal }),
+  ])
+  return { plans: nextPlans, info: nextInfo, records: nextRecords }
+}
+
+function formatVipPrice(value) {
+  const amount = Number(value)
+  if (!Number.isFinite(amount)) return '0.00'
+  return amount.toFixed(2).replace(/\.00$/, '')
+}
+
+function createVipOrderNo(userId) {
+  const suffix = String(Number(userId) || 0).padStart(4, '0').slice(-4)
+  return `VIP${Date.now()}${suffix}${Math.floor(100 + Math.random() * 900)}`
+}
+
+function currentTimeMs() {
+  return Date.now()
+}
+
+function vipOrderStatusLabel(status) {
+  return ({ pending: '待支付', completed: '已完成', cancelled: '已取消', closed: '已关闭' })[status] || status || '未知状态'
+}
+
+function AlipayCashierFrame({ src }) {
+  const [loaded, setLoaded] = useState(false)
+  const [failed, setFailed] = useState(false)
+
+  return (
+    <div className="vip-alipay-cashier">
+      {!loaded && !failed && <span className="vip-cashier-loading"><span className="spinner dark" />正在加载支付宝付款码…</span>}
+      {failed && <span className="vip-cashier-error">支付宝付款码加载失败，请取消订单后重试</span>}
+      {!failed && <iframe
+        title="支付宝官方付款码"
+        src={src}
+        width="220"
+        height="220"
+        marginWidth="0"
+        marginHeight="0"
+        scrolling="no"
+        sandbox="allow-forms allow-scripts allow-same-origin"
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+      />}
+    </div>
+  )
+}
+
+function VipPage({ user, onRefreshAccount }) {
+  const [plans, setPlans] = useState([])
+  const [vipInfo, setVipInfo] = useState(null)
+  const [records, setRecords] = useState([])
+  const [selectedPlanId, setSelectedPlanId] = useState(null)
+  const [paymentMethod, setPaymentMethod] = useState('alipay')
+  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [busy, setBusy] = useState('')
+  const [action, setAction] = useState(null)
+  const [paymentOrder, setPaymentOrder] = useState(null)
+  const [successOrder, setSuccessOrder] = useState(null)
+  const [paymentNow, setPaymentNow] = useState(0)
+  const paymentOrderRef = useRef(null)
+
+  const updatePaymentOrder = (nextOrder) => {
+    paymentOrderRef.current = nextOrder
+    setPaymentNow(nextOrder.openedAtMs || 0)
+    setPaymentOrder(nextOrder)
+  }
+
+  const clearPaymentOrder = () => {
+    paymentOrderRef.current = null
+    setPaymentOrder(null)
+  }
+
+  const applyVipData = (data) => {
+    setPlans(data.plans)
+    setVipInfo(data.info)
+    setRecords(data.records)
+    setSelectedPlanId((current) => current || data.plans.find((plan) => plan.recommend)?.id || data.plans[0]?.id || null)
+  }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    loadVipData(user.id, { signal: controller.signal })
+      .then(applyVipData)
+      .catch((error) => {
+        if (error?.name !== 'AbortError') setAction({ type: 'error', text: error instanceof Error ? error.message : '加载会员信息失败，请稍后重试' })
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [user.id])
+
+  const refreshVipData = async (showLoading = true, activeOrder = paymentOrderRef.current) => {
+    if (showLoading) setRefreshing(true)
+    try {
+      const data = await loadVipData(user.id)
+      applyVipData(data)
+      const paidOrder = activeOrder && data.records.find((record) => record.order_no === activeOrder.orderNo)
+      if (paidOrder?.status === 'completed') {
+        clearPaymentOrder()
+        setSuccessOrder({
+          ...activeOrder,
+          record: paidOrder,
+          info: data.info,
+          completedAt: paidOrder.paid_at || new Date().toISOString(),
+        })
+        try {
+          await onRefreshAccount?.()
+        } catch {
+          // 会员页面的数据已经刷新，账号资料刷新失败不影响购买结果。
+        }
+      } else if (activeOrder && ['cancelled', 'closed'].includes(paidOrder?.status)) {
+        clearPaymentOrder()
+        setAction({ type: 'error', text: '该订单已取消，请重新选择套餐购买' })
+      }
+      return data
+    } catch (error) {
+      setAction({ type: 'error', text: error instanceof Error ? error.message : '刷新会员信息失败，请稍后重试' })
+      throw error
+    } finally {
+      if (showLoading) setRefreshing(false)
+    }
+  }
+
+  const selectedPlan = plans.find((plan) => Number(plan.id) === Number(selectedPlanId)) || null
+
+  const handlePointsPurchase = async () => {
+    if (!selectedPlan) return
+    setBusy('points')
+    setAction({ type: 'loading', text: `正在使用积分兑换${selectedPlan.name}…` })
+    try {
+      const result = await purchaseVipWithPoints({ userId: user.id, planId: selectedPlan.id })
+      await refreshVipData(false)
+      try {
+        await onRefreshAccount?.()
+      } catch {
+        // 会员页已完成刷新。
+      }
+      setAction({ type: 'success', text: result.message || `${selectedPlan.name}已开通` })
+    } catch (error) {
+      setAction({ type: 'error', text: error instanceof Error ? error.message : '积分兑换失败，请稍后重试' })
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleOnlinePayment = async () => {
+    if (!selectedPlan) return
+    setBusy('online')
+    setAction({ type: 'loading', text: '正在创建支付订单…' })
+    try {
+      const orderNo = createVipOrderNo(user.id)
+      const isWechat = paymentMethod === 'wxpay'
+      const orderData = await createVipOrder({
+        userId: user.id,
+        planId: selectedPlan.id,
+        orderNo,
+        payType: isWechat ? 'wechat' : 'alipay',
+      })
+      let qrCode = wxpayQRCode
+      let cashierUrl = ''
+      let countdown = Math.max(0, Number(orderData.countdown) || 0)
+      if (!isWechat) {
+        const payment = await createAlipayPayment({
+          orderNo,
+          amount: orderData.amount ?? selectedPlan.price,
+          title: orderData.plan_name || selectedPlan.name,
+          userId: user.id,
+        })
+        cashierUrl = payment.pay_url
+        countdown = Math.max(0, Number(payment.countdown) || countdown)
+      }
+      const expiredAt = orderData.expired_at || ''
+      const openedAtMs = currentTimeMs()
+      updatePaymentOrder({
+        orderNo,
+        planId: Number(selectedPlan.id),
+        planName: orderData.plan_name || selectedPlan.name,
+        amount: Number(orderData.amount ?? selectedPlan.price),
+        paymentMethod: isWechat ? 'wechat' : 'alipay',
+        qrCode: isWechat ? qrCode : '',
+        cashierUrl,
+        expiredAt,
+        openedAtMs,
+        expiresAtMs: openedAtMs + countdown * 1000,
+        notified: false,
+      })
+      setAction(null)
+    } catch (error) {
+      setAction({ type: 'error', text: error instanceof Error ? error.message : '创建支付订单失败，请稍后重试' })
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleWechatPaid = async () => {
+    const activeOrder = paymentOrderRef.current
+    if (!activeOrder || activeOrder.paymentMethod !== 'wechat' || activeOrder.notified) return
+    setBusy('notify')
+    try {
+      const result = await notifyWechatPaid({ userId: user.id, planId: activeOrder.planId })
+      updatePaymentOrder({
+        ...activeOrder,
+        orderNo: result.order_no || activeOrder.orderNo,
+        notified: true,
+      })
+      setAction({ type: 'success', text: result.message || '已通知管理员，请等待审核开通' })
+    } catch (error) {
+      setAction({ type: 'error', text: error instanceof Error ? error.message : '通知管理员失败，请稍后重试' })
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleCancelPayment = async () => {
+    const activeOrder = paymentOrderRef.current
+    if (!activeOrder) return
+    setBusy('cancel')
+    try {
+      await cancelVipOrder({ userId: user.id, orderNo: activeOrder.orderNo })
+      clearPaymentOrder()
+      await refreshVipData(false, null)
+      setAction({ type: 'success', text: '订单已取消' })
+    } catch (error) {
+      setAction({ type: 'error', text: error instanceof Error ? error.message : '取消订单失败，请稍后重试' })
+    } finally {
+      setBusy('')
+    }
+  }
+
+  useEffect(() => {
+    if (!paymentOrder) return undefined
+    const timer = window.setInterval(() => setPaymentNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [paymentOrder])
+
+  useEffect(() => {
+    if (!paymentOrder) return undefined
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const data = await loadVipData(user.id)
+        if (cancelled) return
+        applyVipData(data)
+        const currentOrder = paymentOrderRef.current
+        if (currentOrder?.paymentMethod === 'alipay') {
+          try {
+            await queryAlipayPayment({ orderNo: currentOrder.orderNo })
+          } catch {
+            // 支付宝查询失败时继续以会员订单回调状态为准。
+          }
+        }
+        const matched = currentOrder && data.records.find((record) => record.order_no === currentOrder.orderNo)
+        if (matched?.status === 'completed') {
+          clearPaymentOrder()
+          setSuccessOrder({
+            ...currentOrder,
+            record: matched,
+            info: data.info,
+            completedAt: matched.paid_at || new Date().toISOString(),
+          })
+          try {
+            await onRefreshAccount?.()
+          } catch {
+            // 会员数据已刷新，账号资料刷新失败不影响订单结果。
+          }
+        } else if (['cancelled', 'closed'].includes(matched?.status)) {
+          clearPaymentOrder()
+          setAction({ type: 'error', text: '订单已关闭，请重新选择套餐购买' })
+        }
+      } catch {
+        // 自动轮询失败时保留弹窗，下一次轮询继续尝试。
+      }
+    }
+    poll()
+    const timer = window.setInterval(poll, 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [paymentOrder, user.id, onRefreshAccount])
+
+  const paymentSeconds = paymentOrder?.expiresAtMs
+    ? Math.max(0, Math.ceil((paymentOrder.expiresAtMs - paymentNow) / 1000))
+    : 0
+  const paymentMinutes = String(Math.floor(paymentSeconds / 60)).padStart(2, '0')
+  const paymentSecondsPart = String(paymentSeconds % 60).padStart(2, '0')
+  const paymentMethodLabel = paymentOrder?.paymentMethod === 'wechat' ? '微信支付' : '支付宝'
+
+  return (
+    <div className="vip-page">
+      <section className="vip-hero">
+        <div className="vip-hero-copy">
+          <span className="vip-hero-icon"><Sparkles size={22} /></span>
+          <div><span className="vip-kicker">ClipFetch VIP</span><h2>升级会员，保存更自由</h2><p>解锁更高解析额度、高清保存和批量处理能力，按需选择适合你的会员套餐。</p></div>
+        </div>
+        <div className="vip-current-card">
+          <span>当前会员状态</span>
+          <strong>{vipInfo?.vip_name || vipLevelLabel(vipInfo?.vip_level || 0)}</strong>
+          <small>{vipInfo?.is_permanent ? '永久有效' : vipInfo?.expire_date ? `有效期至 ${vipInfo.expire_date}` : '当前为普通用户'}</small>
+        </div>
+      </section>
+
+      {action && <div className={`vip-action is-${action.type}`} role={action.type === 'error' ? 'alert' : 'status'}>{action.type === 'loading' ? <span className="spinner dark" /> : action.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}{action.text}</div>}
+
+      <section className="vip-overview-card">
+        <div><span>会员权益</span><strong>{vipInfo?.is_vip ? `${vipInfo.vip_name || '会员'}${vipInfo.is_permanent ? '' : ` · 剩余 ${vipInfo.days_left || 0} 天`}` : '开通会员后立即生效'}</strong></div>
+        <div><span>当前积分</span><strong>{Number(vipInfo?.points || 0)} 分</strong></div>
+        <button className="soft-button" type="button" disabled={refreshing || loading} onClick={() => refreshVipData()}>{refreshing ? <span className="spinner dark" /> : <RefreshCw size={14} />}刷新状态</button>
+      </section>
+
+      <section className="vip-section-card">
+        <header className="vip-section-header"><div><span>选择套餐</span><h2>会员方案</h2><p>选择套餐后，可使用积分兑换或在线支付。</p></div><span className="vip-safe-note"><ShieldCheck size={14} />支付由服务器安全处理</span></header>
+        {loading ? (
+          <div className="vip-loading"><span className="spinner dark" />正在加载会员套餐…</div>
+        ) : plans.length ? (
+          <div className="vip-plan-grid">
+            {plans.map((plan) => {
+              const selected = Number(plan.id) === Number(selectedPlanId)
+              return <button className={`vip-plan-card ${selected ? 'is-selected' : ''} ${plan.recommend ? 'is-recommend' : ''}`} type="button" key={plan.id} onClick={() => setSelectedPlanId(plan.id)}>
+                {plan.recommend && <span className="vip-plan-badge">推荐方案</span>}
+                <span className="vip-plan-name">{plan.name}</span>
+                <span className="vip-plan-duration">{plan.days > 0 ? `${plan.days} 天有效期` : '永久有效'}</span>
+                <span className="vip-plan-price"><small>¥</small>{formatVipPrice(plan.price)}</span>
+                {Number(plan.original_price) > Number(plan.price) && <span className="vip-plan-original">原价 ¥{formatVipPrice(plan.original_price)} · {plan.discount}</span>}
+                <span className="vip-plan-points">积分兑换需 {Number(plan.points || 0)} 分</span>
+                <span className="vip-plan-description">{plan.description || '更高解析额度与高清保存能力'}</span>
+                <span className="vip-plan-check">{selected ? '已选择' : '选择套餐'}{selected && <Check size={14} />}</span>
+              </button>
+            })}
+          </div>
+        ) : (
+          <div className="vip-empty"><Sparkles size={22} /><strong>暂时没有可购买的套餐</strong><p>请稍后刷新，或联系管理员检查会员套餐配置。</p></div>
+        )}
+      </section>
+
+      {selectedPlan && !loading && <section className="vip-checkout-card">
+        <div className="vip-checkout-summary"><div><span>已选择套餐</span><strong>{selectedPlan.name}</strong><small>{selectedPlan.days > 0 ? `${selectedPlan.days} 天有效期` : '永久有效'} · {selectedPlan.description || '会员权益即时生效'}</small></div><div className="vip-checkout-price"><small>¥</small>{formatVipPrice(selectedPlan.price)}</div></div>
+        <div className="vip-payment-options">
+          <div className="vip-payment-methods"><span>在线支付方式</span><button className={paymentMethod === 'alipay' ? 'is-selected' : ''} type="button" onClick={() => setPaymentMethod('alipay')}>支付宝</button><button className={paymentMethod === 'wxpay' ? 'is-selected' : ''} type="button" onClick={() => setPaymentMethod('wxpay')}>微信支付</button></div>
+          <div className="vip-payment-actions"><button className="vip-points-button" type="button" disabled={Boolean(busy) || Number(vipInfo?.points || 0) < Number(selectedPlan.points || 0)} onClick={handlePointsPurchase}><Sparkles size={15} />{busy === 'points' ? '兑换中…' : Number(vipInfo?.points || 0) < Number(selectedPlan.points || 0) ? '积分不足' : `用 ${Number(selectedPlan.points || 0)} 积分兑换`}</button><button className="vip-pay-button" type="button" disabled={Boolean(busy)} onClick={handleOnlinePayment}><Download size={15} />{busy === 'online' ? '创建订单…' : '在线支付并开通'}</button></div>
+        </div>
+        <p className="vip-payment-tip">支付宝官方付款码或微信收款码会直接显示在应用内，扫码完成后系统会自动确认订单状态。</p>
+      </section>}
+
+      {paymentOrder && <div className="vip-modal-backdrop" role="presentation">
+        <section className="vip-payment-modal" role="dialog" aria-modal="true" aria-labelledby="vip-payment-title">
+          <header className="vip-payment-modal-header">
+            <div><span className="vip-kicker">订单支付</span><h2 id="vip-payment-title">{paymentOrder.paymentMethod === 'wechat' ? '微信扫码支付' : '支付宝扫码支付'}</h2></div>
+            <button className="icon-button" type="button" aria-label="取消支付" onClick={handleCancelPayment} disabled={Boolean(busy)}><X size={18} /></button>
+          </header>
+          <div className="vip-payment-modal-body">
+            {paymentOrder.paymentMethod === 'wechat' ? <div className="vip-wechat-payment-panel">
+              <div className="vip-wechat-receipt">
+                {paymentOrder.qrCode && <img src={paymentOrder.qrCode} alt="微信支付收款码" />}
+              </div>
+              <strong>¥{formatVipPrice(paymentOrder.amount)}</strong>
+              <small>请使用微信扫描收款码，按订单金额付款</small>
+            </div> : <div className="vip-alipay-qr-panel">
+              <div className="vip-alipay-qr-frame">
+                {paymentOrder.cashierUrl && <AlipayCashierFrame src={paymentOrder.cashierUrl} />}
+              </div>
+              <strong>¥{formatVipPrice(paymentOrder.amount)}</strong>
+              <small>请使用支付宝扫描二维码</small>
+            </div>}
+            <div className="vip-payment-modal-info">
+              <div className="vip-payment-state"><Clock3 size={16} /><span>{paymentOrder.notified ? '已通知管理员，等待审核' : '等待支付'}</span></div>
+              <dl className="vip-payment-details">
+                <div><dt>会员套餐</dt><dd>{paymentOrder.planName}</dd></div>
+                <div><dt>订单号</dt><dd>{paymentOrder.orderNo}</dd></div>
+                <div><dt>支付方式</dt><dd>{paymentMethodLabel}</dd></div>
+              </dl>
+              <div className={`vip-payment-countdown ${paymentSeconds < 120 ? 'is-warning' : ''}`}><span>订单倒计时</span><strong>{paymentSeconds > 0 ? `${paymentMinutes}:${paymentSecondsPart}` : '已超时'}</strong></div>
+              {paymentOrder.paymentMethod === 'wechat' ? <div className="vip-wechat-notice"><strong>微信收款码支付</strong><p>请使用微信扫描收款码完成付款，支付后请联系客服开通。</p><p>UID：<b>{user.uid || user.id}</b></p><p>客服微信：<b>F-fovik-H-0111</b></p><p>点击“我已支付”后，系统会发送邮件通知管理员核对。</p></div> : <p className="vip-alipay-notice"><strong>支付宝官方付款码</strong><br />请使用支付宝扫描付款码完成付款。支付成功后系统会自动检测回调并关闭此弹窗。</p>}
+            </div>
+          </div>
+          <footer className="vip-payment-modal-footer">
+            <button className="soft-button" type="button" onClick={handleCancelPayment} disabled={Boolean(busy)}>{busy === 'cancel' ? '取消中…' : '取消支付'}</button>
+            {paymentOrder.paymentMethod === 'wechat' && <button className="vip-pay-button" type="button" onClick={handleWechatPaid} disabled={Boolean(busy) || paymentOrder.notified}>{busy === 'notify' ? '通知中…' : paymentOrder.notified ? '已通知管理员' : '我已支付'}</button>}
+          </footer>
+        </section>
+      </div>}
+
+      {successOrder && <div className="vip-modal-backdrop" role="presentation">
+        <section className="vip-success-modal" role="dialog" aria-modal="true" aria-labelledby="vip-success-title">
+          <div className="vip-success-icon"><CheckCircle2 size={28} /></div>
+          <span className="vip-kicker">支付完成</span>
+          <h2 id="vip-success-title">会员已开通</h2>
+          <p className="vip-success-copy">支付已确认，会员权益已经生效。</p>
+          <dl className="vip-success-details">
+            <div><dt>会员套餐</dt><dd>{successOrder.planName}</dd></div>
+            <div><dt>支付金额</dt><dd>¥{formatVipPrice(successOrder.amount)}</dd></div>
+            <div><dt>订单号</dt><dd>{successOrder.record?.order_no || successOrder.orderNo}</dd></div>
+            <div><dt>支付方式</dt><dd>{successOrder.paymentMethod === 'wechat' ? '微信支付' : '支付宝'}</dd></div>
+            <div><dt>会员有效期</dt><dd>{successOrder.info?.is_permanent ? '永久有效' : successOrder.record?.expire_time || successOrder.info?.expire_date || '已生效'}</dd></div>
+            <div><dt>完成时间</dt><dd>{formatAccountDate(successOrder.completedAt)}</dd></div>
+          </dl>
+          <button className="vip-pay-button vip-success-close" type="button" onClick={() => setSuccessOrder(null)}>完成</button>
+        </section>
+      </div>}
+
+      <section className="vip-orders-card">
+        <header className="vip-section-header"><div><span>购买记录</span><h2>最近订单</h2><p>查看会员购买和支付状态。</p></div></header>
+        {records.length ? <div className="vip-order-list">{records.slice(0, 6).map((record) => <div className="vip-order-row" key={record.id || record.order_no}><div><strong>{record.plan_name}</strong><small>{record.order_no} · {formatAccountDate(record.created_at)}</small></div><span className={`vip-order-status is-${record.status}`}>{vipOrderStatusLabel(record.status)}</span><strong className="vip-order-amount">¥{formatVipPrice(record.amount)}</strong></div>)}</div> : <div className="vip-empty vip-orders-empty"><Clock3 size={21} /><strong>还没有会员订单</strong><p>选择一个套餐后，订单会显示在这里。</p></div>}
+      </section>
+    </div>
+  )
+}
+
 function SettingToggle({ checked, onChange, label }) {
   return <label className="switch" aria-label={label}><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><span /></label>
 }
 
-function SettingsPage({ settings, onChange, onReset }) {
+function SettingsPage({ settings, onChange, onReset, onCheckUpdates, updateChecking }) {
   const [effectiveDirectory, setEffectiveDirectory] = useState(settings.downloadDirectory || '系统视频 / ClipFetch')
   const [directoryBusy, setDirectoryBusy] = useState(false)
   const [feedback, setFeedback] = useState(null)
@@ -1790,6 +2484,18 @@ function SettingsPage({ settings, onChange, onReset }) {
     setFeedback({ type: 'success', text: '已恢复默认设置' })
   }
 
+  const checkUpdates = async () => {
+    setFeedback(null)
+    try {
+      const update = await onCheckUpdates({ interactive: true })
+      setFeedback(update?.hasUpdate
+        ? { type: 'success', text: `发现新版本 v${update.versionName || update.versionCode}（构建 ${update.versionCode}）` }
+        : { type: 'success', text: '当前已是最新版本' })
+    } catch (error) {
+      setFeedback({ type: 'error', text: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
   return (
     <div className="settings-page settings-page-redesign">
       <section className="settings-overview">
@@ -1810,7 +2516,7 @@ function SettingsPage({ settings, onChange, onReset }) {
           </div>
           <div className="setting-row"><span className="setting-icon"><Gauge size={18} /></span><div><strong>默认视频质量</strong><p>存在多条清晰度线路时优先使用此画质</p></div><SettingsSelect label="默认视频质量" value={settings.videoQuality} options={[{ value: 'best', label: '最高可用画质', description: '优先选择解析结果中的最高画质' }, { value: '1080', label: '最高 1080P', description: '兼顾清晰度与文件大小' }, { value: '720', label: '最高 720P', description: '适合日常保存与分享' }, { value: '480', label: '流畅 480P', description: '文件更小，下载速度更快' }]} onChange={(videoQuality) => onChange({ videoQuality })} /></div>
           <div className="setting-row"><span className="setting-icon"><FileText size={18} /></span><div><strong>文件命名方式</strong><p>统一视频、图片文件夹与封面的名称</p></div><SettingsSelect label="文件命名方式" value={settings.filenameStyle} options={[{ value: 'title', label: '仅内容标题', description: '保持文件名简洁直观' }, { value: 'platform-title', label: '平台 + 标题', description: '方便区分内容来源' }, { value: 'date-title', label: '日期 + 标题', description: '按照保存日期整理文件' }]} onChange={(filenameStyle) => onChange({ filenameStyle })} /></div>
-          <div className="setting-row"><span className="setting-icon"><FolderOpen size={18} /></span><div><strong>下载完成后打开目录</strong><p>每次保存成功后自动在资源管理器中定位文件夹</p></div><SettingToggle label="下载完成后打开目录" checked={settings.openAfterDownload} onChange={(value) => onChange({ openAfterDownload: value })} /></div>
+          <div className="setting-row"><span className="setting-icon"><FolderOpen size={18} /></span><div><strong>下载完成后自动打开文件夹</strong><p>下载成功后在 Windows 资源管理器中打开保存位置，可随时关闭</p></div><SettingToggle label="下载完成后自动打开文件夹" checked={settings.openAfterDownload} onChange={(value) => onChange({ openAfterDownload: value })} /></div>
         </section>
 
         <section className="settings-card">
@@ -1828,7 +2534,7 @@ function SettingsPage({ settings, onChange, onReset }) {
 
         <section className="settings-card settings-about-card">
           <div className="settings-header"><div><span className="settings-section-icon is-slate"><Info size={17} /></span><div><h2>关于 ClipFetch</h2><p>应用版本与本机运行状态</p></div></div></div>
-          <div className="settings-about-body"><BrandMark size={42} /><div><strong>ClipFetch for Windows</strong><p>轻量、清晰的短视频解析与媒体保存工具</p><span>版本 0.1.0</span></div><button type="button" disabled={directoryBusy} onClick={openDownloadDirectory}><FolderOpen size={14} />下载文件</button></div>
+          <div className="settings-about-body"><BrandMark size={42} /><div><strong>ClipFetch for Windows</strong><p>轻量、清晰的短视频解析与媒体保存工具</p><span>版本 {APP_VERSION} · 构建 {APP_BUILD_NUMBER}</span></div><div className="settings-about-actions"><button type="button" disabled={directoryBusy} onClick={openDownloadDirectory}><FolderOpen size={14} />打开下载目录</button><button className="is-primary" type="button" disabled={updateChecking} onClick={checkUpdates}>{updateChecking ? <span className="spinner" /> : <RefreshCw size={14} />}{updateChecking ? '检查中…' : '检查更新'}</button></div></div>
           <footer><span><ShieldCheck size={13} />设置、登录状态与操作偏好仅保存在本机</span><span><CheckCircle2 size={13} />解析服务当前可用</span></footer>
         </section>
       </div>

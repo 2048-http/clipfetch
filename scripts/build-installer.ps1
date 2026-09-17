@@ -1,6 +1,11 @@
 $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$packageManifest = Get-Content -LiteralPath (Join-Path $projectRoot 'package.json') -Raw | ConvertFrom-Json
+$appVersion = [string]$packageManifest.version
+if ([string]::IsNullOrWhiteSpace($appVersion)) {
+  throw 'package.json does not contain a valid version.'
+}
 $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 $innoCandidates = @(
   "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -89,13 +94,13 @@ try {
   & npm.cmd run tauri -- build --no-bundle
   if ($LASTEXITCODE -ne 0) { throw 'Tauri release build failed.' }
 
-  & $iscc /Qp (Join-Path $projectRoot 'installer\ClipFetch.iss')
+  & $iscc /Qp "/DMyAppVersion=$appVersion" (Join-Path $projectRoot 'installer\ClipFetch.iss')
   if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
 } finally {
   Pop-Location
 }
 
-$outputPath = Join-Path $projectRoot 'src-tauri\target\release\bundle\inno\ClipFetch_0.1.1_x64_Setup.exe'
+$outputPath = Join-Path $projectRoot "src-tauri\target\release\bundle\inno\ClipFetch_${appVersion}_x64_Setup.exe"
 if (-not (Test-Path -LiteralPath $outputPath)) {
   throw "Installer output was not found: $outputPath"
 }
