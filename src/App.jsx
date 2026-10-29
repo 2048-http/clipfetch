@@ -14,6 +14,7 @@ import { addFavorite, checkFavoriteIds, getFavorites, removeFavorite } from './l
 import { extractShareUrl, getParseEngines, parseVideoLink } from './lib/videoParseApi'
 import { cancelVipOrder, createAlipayPayment, createVipOrder, getVipInfo, getVipPlans, getVipRecords, notifyWechatPaid, purchaseVipWithPoints, queryAlipayPayment } from './lib/vipApi'
 import { LAST_PAGE_STORAGE_KEY, formatDownloadTitle, readSettings, resetSettings, writeSettings } from './lib/settings'
+import { checkDownloadAllowance, getUserUsage, recordDownloadUsage } from './lib/usageApi'
 import { APP_BUILD_NUMBER, APP_VERSION, checkForUpdates } from './lib/updateApi'
 import {
   AlertCircle, ArrowRight, CalendarDays, Check, CheckCircle2, ChevronLeft, ChevronRight, ClipboardPaste, Clock3, Copy,
@@ -291,19 +292,29 @@ function AccountProfileModal({ profile, loading, error, onClose, onRetry }) {
 
 function DownloadProgressModal({ progress, onClose }) {
   if (!progress) return null
+  const isUpdate = Boolean(progress.isUpdate)
   const failed = progress.phase === 'error'
   const completed = progress.phase === 'completed'
+  const installing = progress.phase === 'installing'
   const hasPercent = Number.isFinite(progress.percent)
   const total = Math.max(1, Number(progress.total) || 1)
   const current = Math.min(total, Math.max(0, Number(progress.current) || 0))
   const percent = hasPercent
     ? Math.min(100, Math.max(0, ((current + Number(progress.percent) / 100) / total) * 100))
     : Math.min(99, (current / total) * 100)
-  const title = failed ? '下载失败' : completed ? '下载完成' : '正在下载文件'
+  const title = failed
+    ? (isUpdate ? '更新下载失败' : '下载失败')
+    : completed
+      ? (isUpdate ? '安装程序已启动' : '下载完成')
+      : installing
+        ? '正在启动安装程序'
+        : isUpdate ? '正在下载更新' : '正在下载文件'
   const status = failed
     ? progress.message || '下载过程中发生错误'
     : completed
-      ? '文件已经保存到本机下载目录'
+      ? (isUpdate ? '安装程序已启动，应用即将进入更新流程' : '文件已经保存到本机下载目录')
+      : installing
+        ? '下载完成，正在启动安装程序…'
       : progress.fileName
         ? `正在保存：${progress.fileName}`
         : '正在连接媒体地址，请稍候…'
@@ -327,9 +338,80 @@ function DownloadProgressModal({ progress, onClose }) {
         </div>
         <div className="download-progress-footer">
           {failed ? <span>请检查网络后重试</span> : completed ? <span>可以继续使用软件</span> : <span>下载过程中请保持软件运行</span>}
-          {completed && <button type="button" onClick={onClose}>完成</button>}
+          {completed && <button type="button" onClick={onClose}>{isUpdate ? '关闭' : '完成'}</button>}
           {failed && <button type="button" onClick={onClose}>关闭</button>}
         </div>
+      </section>
+    </div>
+  )
+}
+
+function DailyUsageModal({ usage, loading, error, onRefresh, onOpenChange, onUpgrade }) {
+  const modalRef = useRef(null)
+  const closeButtonRef = useRef(null)
+
+  useEffect(() => {
+    const previousFocus = document.activeElement
+    closeButtonRef.current?.focus()
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onOpenChange(false)
+        return
+      }
+      if (event.key !== 'Tab' || !modalRef.current) return
+      const focusable = [...modalRef.current.querySelectorAll('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])')]
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => { window.removeEventListener('keydown', handleKeyDown); previousFocus?.focus?.() }
+  }, [onOpenChange])
+
+  const metrics = [
+    { key: 'parse', label: '今日解析', icon: Zap },
+    { key: 'download', label: '今日下载', icon: Download },
+  ]
+  return (
+    <div className="usage-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onOpenChange(false) }}>
+      <section ref={modalRef} className={`usage-modal${usage?.isVip ? ' is-vip' : ''}`} role="dialog" aria-modal="true" aria-labelledby="usage-modal-title" aria-describedby="usage-modal-description">
+        <header className="usage-modal-header">
+          <span className="usage-modal-icon"><Gauge size={23} /></span>
+          <div><h2 id="usage-modal-title">今日额度</h2><p id="usage-modal-description">随时查看今天的解析与下载用量</p></div>
+          <button ref={closeButtonRef} className="usage-modal-close" type="button" aria-label="关闭今日额度" onClick={() => onOpenChange(false)}><X size={19} /></button>
+        </header>
+        <div className="usage-modal-body" aria-busy={loading}>
+          <div className="usage-account-strip">
+            <span className="usage-account-type">{usage?.isVip ? <Sparkles size={15} /> : <UserRound size={15} />}<strong>{usage ? usage.isVip ? '会员用户' : '普通用户' : loading ? '正在同步身份' : '身份待同步'}</strong></span>
+            <span className="usage-reset-note"><Clock3 size={13} />每日自动重置</span>
+          </div>
+          <div className="usage-modal-metrics">
+            {metrics.map(({ key, label, icon: Icon }) => {
+              const limit = usage?.[`${key}Limit`]
+              const remaining = usage?.[`${key}Remaining`]
+              const used = usage?.[`${key}Used`]
+              const available = Boolean(usage && !error)
+              const unlimited = limit === -1
+              const exhausted = available && !unlimited && remaining === 0
+              return <section className={`usage-quota-card is-${key}${exhausted ? ' is-exhausted' : ''}`} key={key} aria-label={label}>
+                <div className="usage-quota-heading"><span><Icon size={17} /></span><h3>{label}</h3>{exhausted && <em>已用完</em>}</div>
+                <div className="usage-quota-value"><strong>{!available ? '—' : unlimited ? '不限' : remaining}</strong>{available && <span>{unlimited ? '次数' : '次'}</span>}</div>
+                <p>{!available ? loading ? '正在读取额度…' : '等待额度同步' : unlimited ? '当前享有不限次权益' : '今日剩余额度'}</p>
+                <div className={`usage-quota-track${available && unlimited ? ' is-unlimited' : ''}`} aria-hidden="true"><i style={{ width: available ? `${unlimited ? 100 : limit > 0 ? Math.max(0, Math.min(100, remaining / limit * 100)) : 0}%` : '0%' }} /></div>
+                <dl><div><dt>已使用</dt><dd>{available ? `${used} 次` : '—'}</dd></div><div><dt>每日总额</dt><dd>{!available ? '—' : unlimited ? '不限次数' : `${limit} 次`}</dd></div></dl>
+              </section>
+            })}
+          </div>
+          {error && <div className="usage-modal-error" role="alert"><AlertCircle size={16} /><span>{error}</span></div>}
+          <p className="usage-sync-note"><ShieldCheck size={14} />额度以当前账号权益为准，使用后自动同步。</p>
+        </div>
+        <footer className="usage-modal-footer">
+          <button className="usage-refresh-button" type="button" disabled={loading} onClick={onRefresh}><RefreshCw size={14} className={loading ? 'is-spinning' : ''} />{loading ? '正在同步…' : error ? '重新获取额度' : '刷新额度'}</button>
+          <span className="usage-sync-status" role="status">{loading ? '正在获取最新用量' : error ? '同步失败，请重试' : usage ? '已同步最新额度' : '等待额度同步'}</span>
+          {usage && !usage.isVip && <button className="usage-upgrade-button" type="button" onClick={onUpgrade}>查看会员权益<ChevronRight size={14} /></button>}
+        </footer>
       </section>
     </div>
   )
@@ -365,9 +447,9 @@ function UpdateDialog({ update, action, onLater, onDownload }) {
         {action && <div className={`update-dialog-action is-${action.type}`} role={action.type === 'error' ? 'alert' : 'status'}>{action.type === 'error' ? <AlertCircle size={14} /> : <CheckCircle2 size={14} />}{action.text}</div>}
         <div className="update-dialog-footer">
           {!isForce && <button className="update-dialog-later" type="button" onClick={onLater}>稍后再说</button>}
-          <button className="update-dialog-download" type="button" disabled={!hasDownload} onClick={onDownload}><Download size={15} />{hasDownload ? '前往下载并安装' : '暂时没有下载地址'}</button>
+          <button className="update-dialog-download" type="button" disabled={!hasDownload} onClick={onDownload}><Download size={15} />{hasDownload ? '下载并安装' : '暂时没有下载地址'}</button>
         </div>
-        {isForce && <small className="update-dialog-force-tip">这是必须更新的版本，点击“前往下载并安装”后将打开官方安装包地址。</small>}
+        {isForce && <small className="update-dialog-force-tip">这是必须更新的版本，点击“下载并安装”后会在应用内下载并启动安装程序。</small>}
       </section>
     </div>
   )
@@ -758,6 +840,11 @@ function App() {
   const [engineDialogOpen, setEngineDialogOpen] = useState(false)
   const [resultAction, setResultAction] = useState(null)
   const [downloadProgress, setDownloadProgress] = useState(null)
+  const [dailyUsage, setDailyUsage] = useState(null)
+  const [dailyUsageLoading, setDailyUsageLoading] = useState(Boolean(user))
+  const [dailyUsageError, setDailyUsageError] = useState('')
+  const [dailyUsageRefreshKey, setDailyUsageRefreshKey] = useState(0)
+  const [dailyUsageOpen, setDailyUsageOpen] = useState(false)
   const [updateInfo, setUpdateInfo] = useState(null)
   const [updateChecking, setUpdateChecking] = useState(false)
   const [updateAction, setUpdateAction] = useState(null)
@@ -789,6 +876,7 @@ function App() {
   const accountProfileControllerRef = useRef(null)
   const lastClipboardLinkRef = useRef('')
   const updateAutoCheckRef = useRef(false)
+  const downloadBusyRef = useRef(false)
 
   useEffect(() => {
     if (!('__TAURI_INTERNALS__' in window)) return undefined
@@ -823,6 +911,41 @@ function App() {
     setParseEnginesRefreshKey((key) => key + 1)
   }
 
+  const refreshDailyUsage = () => {
+    setDailyUsageLoading(true)
+    setDailyUsageError('')
+    setDailyUsageRefreshKey((key) => key + 1)
+  }
+
+  useEffect(() => {
+    if (!user?.id) return undefined
+
+    const controller = new AbortController()
+    const loadUsage = () => getUserUsage(user.id, { signal: controller.signal })
+      .then((usage) => {
+        if (controller.signal.aborted) return
+        setDailyUsage(usage)
+        setDailyUsageError('')
+      })
+      .catch((error) => {
+        if (error?.name !== 'AbortError') setDailyUsageError(error instanceof Error ? error.message : '获取今日额度失败')
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDailyUsageLoading(false)
+      })
+    loadUsage()
+    const refreshOnFocus = () => { if (!document.hidden) loadUsage() }
+    const timer = window.setInterval(refreshOnFocus, 60000)
+    window.addEventListener('focus', refreshOnFocus)
+    document.addEventListener('visibilitychange', refreshOnFocus)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refreshOnFocus)
+      document.removeEventListener('visibilitychange', refreshOnFocus)
+    }
+  }, [user?.id, user?.vipLevel, user?.vipExpire, dailyUsageRefreshKey])
+
   const checkUpdates = async ({ interactive = false, signal } = {}) => {
     setUpdateChecking(true)
     if (interactive) setUpdateAction(null)
@@ -843,12 +966,27 @@ function App() {
       setUpdateAction({ type: 'error', text: '服务器暂未提供可用的安装包地址' })
       return
     }
+    setUpdateAction(null)
+    setDownloadProgress({
+      phase: 'starting',
+      current: 0,
+      total: 1,
+      percent: null,
+      fileName: '更新安装包',
+      title: `ClipFetch v${updateInfo.versionName || updateInfo.versionCode}`,
+      isUpdate: true,
+    })
+    setUpdateInfo(null)
     try {
-      if ('__TAURI_INTERNALS__' in window) await invoke('open_url', { url: updateInfo.downloadUrl })
-      else window.open(updateInfo.downloadUrl, '_blank', 'noopener,noreferrer')
-      setUpdateAction({ type: 'success', text: '已打开官方安装包下载地址，请下载后运行安装程序' })
+      if (!('__TAURI_INTERNALS__' in window)) throw new Error('请在 Windows 客户端中执行更新')
+      await invoke('download_update', {
+        url: updateInfo.downloadUrl,
+        version: updateInfo.versionName || String(updateInfo.versionCode || 'latest'),
+      })
     } catch (error) {
-      setUpdateAction({ type: 'error', text: error instanceof Error ? error.message : String(error) })
+      const message = error instanceof Error ? error.message : String(error)
+      setDownloadProgress((current) => current?.isUpdate ? { ...current, phase: 'error', message } : current)
+      setUpdateAction({ type: 'error', text: message })
     }
   }
 
@@ -904,6 +1042,7 @@ function App() {
 
   const refreshAuthenticatedUser = async () => {
     if (!user?.id) return
+    refreshDailyUsage()
     const profile = await getAccountProfile(user.id)
     const nextUser = { ...user, ...profile }
     const localValue = window.localStorage.getItem(AUTH_STORAGE_KEY)
@@ -951,6 +1090,7 @@ function App() {
     } finally {
       if (parseControllerRef.current === controller) parseControllerRef.current = null
       setIsParsing(false)
+      refreshDailyUsage()
     }
   }
 
@@ -1038,6 +1178,10 @@ function App() {
   }
 
   const handleAuthenticated = (nextUser, remember) => {
+    setDailyUsageOpen(false)
+    setDailyUsage(null)
+    setDailyUsageError('')
+    setDailyUsageLoading(true)
     window.localStorage.removeItem(AUTH_STORAGE_KEY)
     window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
     const storage = remember ? window.localStorage : window.sessionStorage
@@ -1058,6 +1202,10 @@ function App() {
   }
 
   const logout = () => {
+    setDailyUsageOpen(false)
+    setDailyUsage(null)
+    setDailyUsageError('')
+    setDailyUsageLoading(false)
     window.localStorage.removeItem(AUTH_STORAGE_KEY)
     window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
     setLogoutConfirmOpen(false)
@@ -1140,12 +1288,14 @@ function App() {
   }
 
   const downloadRecord = async (record, selection = {}, setAction = setRecordAction) => {
-    if (!record) return
+    if (!record || downloadBusyRef.current) return false
+    downloadBusyRef.current = true
     setAction({ type: 'loading', text: '正在保存媒体文件…' })
     const downloadTitle = formatDownloadTitle(record, settings.filenameStyle)
     setDownloadProgress({ phase: 'starting', current: 0, total: 1, percent: null, fileName: null, title: downloadTitle })
     try {
       if (!('__TAURI_INTERNALS__' in window)) throw new Error('请在 Windows 客户端中下载文件')
+      await checkDownloadAllowance(user.id)
       const directories = []
       let fileCount = 0
       const downloadDirectory = settings.downloadDirectory || null
@@ -1204,6 +1354,12 @@ function App() {
         }
         if (!fileCount) throw new Error('请至少选择一项可保存的内容')
       }
+      let usageSyncMessage = ''
+      try {
+        await recordDownloadUsage(user.id)
+      } catch {
+        usageSyncMessage = '，文件已保存，但下载额度同步失败，请刷新今日额度'
+      }
       const savedDirectories = [...new Set(directories)].join('、')
       let openDirectoryFailed = false
       let openDirectoryError = ''
@@ -1218,7 +1374,7 @@ function App() {
       const openDirectoryMessage = openDirectoryFailed
         ? `，但未能自动打开目录${openDirectoryError ? `：${openDirectoryError}` : ''}`
         : ''
-      setAction({ type: 'success', text: `已保存 ${fileCount} 个文件到 ${savedDirectories}${openDirectoryMessage}` })
+      setAction({ type: 'success', text: `已保存 ${fileCount} 个文件到 ${savedDirectories}${openDirectoryMessage}${usageSyncMessage}` })
       setDownloadProgress((current) => current ? { ...current, phase: 'completed', current: current.total, total: current.total, percent: 100 } : current)
       window.setTimeout(() => setDownloadProgress((current) => current?.phase === 'completed' ? null : current), 1400)
       return true
@@ -1227,6 +1383,9 @@ function App() {
       setAction({ type: 'error', text: message })
       setDownloadProgress((current) => current ? { ...current, phase: 'error', message } : current)
       return false
+    } finally {
+      downloadBusyRef.current = false
+      refreshDailyUsage()
     }
   }
 
@@ -1527,7 +1686,10 @@ function App() {
       <main className="workspace">
         <header className="topbar">
           <div><h1>{active === 'home' ? '视频解析' : active === 'history' ? '解析记录' : active === 'record' ? '记录详情' : active === 'favorites' ? '我的收藏' : active === 'vip' ? '会员中心' : '应用设置'}</h1><p>{active === 'home' ? '从分享链接提取清晰、无水印的视频' : active === 'history' ? '查看当前账号最近解析完成的内容' : active === 'record' ? '观看并保存这条记录中的媒体内容' : active === 'favorites' ? '集中查看你保存的视频' : active === 'vip' ? '升级会员，解锁更高额度和高清保存能力' : '设置下载与应用行为'}</p></div>
-          <div className="topbar-actions"><button className={`engine-status${parseEnginesError ? ' is-error' : ''}`} type="button" aria-haspopup="dialog" aria-expanded={engineDialogOpen} title={parseEnginesError || '点击切换解析接口引擎'} onClick={() => { setEngineDialogOpen(true); if (parseEnginesError) retryParseEngines() }}><span /><div><strong>{parseEnginesError ? '引擎列表加载失败' : '解析服务可用'}</strong><small>{parseEnginesLoading ? '正在读取接口引擎' : activeParseEngine ? `${activeParseEngine.name} · ${activeParseEngine.description}` : '智能路由 · 自动匹配'}</small></div><ChevronRight className="engine-status-chevron" size={14} /></button><button className="account-chip" type="button" aria-label="查看账号全部信息" title="查看账号全部信息" onClick={openAccountProfile}><UserAvatar user={user} /><span className="account-chip-copy"><strong>{user.name}</strong><small>{user.email || `UID ${user.uid}`}</small></span><ChevronRight className="account-chip-arrow" size={15} /></button><button className="topbar-logout" type="button" aria-label="退出登录" title="退出登录" onClick={() => setLogoutConfirmOpen(true)}><LogOut size={17} /></button></div>
+          <div className="topbar-actions">
+            <button className="topbar-usage" type="button" aria-haspopup="dialog" aria-expanded={dailyUsageOpen} title="查看今日解析与下载额度" onClick={() => { setDailyUsageOpen(true); refreshDailyUsage() }}><span className="topbar-usage-icon"><Gauge size={19} /></span><span className="topbar-usage-copy"><strong>今日额度</strong><small>查看使用情况</small></span><ChevronRight size={13} /></button>
+            <button className={`engine-status${parseEnginesError ? ' is-error' : ''}`} type="button" aria-haspopup="dialog" aria-expanded={engineDialogOpen} title={parseEnginesError || '点击切换解析接口引擎'} onClick={() => { setEngineDialogOpen(true); if (parseEnginesError) retryParseEngines() }}><span /><div><strong>{parseEnginesError ? '引擎列表加载失败' : '解析服务可用'}</strong><small>{parseEnginesLoading ? '正在读取接口引擎' : activeParseEngine ? `${activeParseEngine.name} · ${activeParseEngine.description}` : '智能路由 · 自动匹配'}</small></div><ChevronRight className="engine-status-chevron" size={14} /></button><button className="account-chip" type="button" aria-label="查看账号全部信息" title="查看账号全部信息" onClick={openAccountProfile}><UserAvatar user={user} /><span className="account-chip-copy"><strong>{user.name}</strong><small>{user.email || `UID ${user.uid}`}</small></span><ChevronRight className="account-chip-arrow" size={15} /></button><button className="topbar-logout" type="button" aria-label="退出登录" title="退出登录" onClick={() => setLogoutConfirmOpen(true)}><LogOut size={17} /></button>
+          </div>
         </header>
 
         {active === 'home' && (
@@ -1568,11 +1730,12 @@ function App() {
         {active === 'history' && <LibraryPage grid title="全部解析记录" description={recordsLoading && !history.length ? '正在同步解析记录…' : `共 ${recordsTotal} 条解析记录`} items={history} loading={recordsLoading} error={recordsError} onRetry={refreshRecords} onOpen={openRecord} onUse={useRecordLink} onDelete={requestDeleteRecord} onFavorite={toggleFavorite} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} page={recordsPage} totalPages={recordsTotalPages} onPageChange={changeRecordsPage} />}
         {active === 'record' && <RecordDetailPage key={recordDetail ? `${recordDetail.id}-${recordDetail.images?.length || 0}-${recordDetail.liveVideos?.length || 0}` : 'record-loading'} record={recordDetail} loading={recordDetailLoading} error={recordDetailError} action={recordAction} onBack={() => setActive('history')} onRetry={() => openRecord(recordDetail)} onDownload={downloadRecord} onCopySource={copyRecordSource} onFavorite={toggleFavorite} isFavorite={recordDetail ? favoriteIds.includes(recordDetail.id) : false} favoritePending={recordDetail ? favoritePendingKeys.includes(favoriteKey(recordDetail)) : false} autoplayMotion={settings.autoplayMotion && !settings.reduceMotion} />}
         {active === 'favorites' && <LibraryPage title="我的收藏" description={favoritesLoading && !favoriteItems.length ? '正在同步收藏…' : `共 ${favoritesTotal} 个收藏`} items={favoriteItems} loading={favoritesLoading} error={favoritesError} onRetry={refreshFavorites} refreshLabel="刷新收藏" onOpen={openRecord} onUse={useRecordLink} onDelete={requestDeleteRecord} onFavorite={toggleFavorite} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} page={favoritesPage} totalPages={favoritesTotalPages} onPageChange={changeFavoritesPage} emptyIcon={Heart} emptyTitle="收藏夹还是空的" emptyText="解析内容后点击收藏按钮，常用内容会同步保存在当前账号下。" emptyAction="去解析视频" onEmptyAction={() => setActive('home')} />}
-        {active === 'vip' && <VipPage user={user} onRefreshAccount={refreshAuthenticatedUser} />}
+        {active === 'vip' && <VipPage user={user} onRefreshAccount={refreshAuthenticatedUser} onRefreshUsage={refreshDailyUsage} />}
         {active === 'settings' && <SettingsPage settings={settings} onChange={updateSettings} onReset={restoreDefaultSettings} onCheckUpdates={checkUpdates} updateChecking={updateChecking} />}
       </main>
       {favoriteNotice && <div className={`favorite-toast is-${favoriteNotice.type}`} role={favoriteNotice.type === 'error' ? 'alert' : 'status'}>{favoriteNotice.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}<span>{favoriteNotice.text}</span></div>}
       {accountProfileOpen && <AccountProfileModal profile={accountProfile} loading={accountProfileLoading} error={accountProfileError} onClose={closeAccountProfile} onRetry={loadAccountProfile} />}
+      {dailyUsageOpen && <DailyUsageModal usage={dailyUsage} loading={dailyUsageLoading} error={dailyUsageError} onRefresh={refreshDailyUsage} onOpenChange={setDailyUsageOpen} onUpgrade={() => { setDailyUsageOpen(false); setActive('vip') }} />}
       {engineDialogOpen && <div className="confirm-backdrop engine-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEngineDialogOpen(false) }}><section className="confirm-dialog engine-dialog" role="dialog" aria-modal="true" aria-labelledby="engine-dialog-title" aria-describedby="engine-dialog-description"><div className="engine-dialog-header"><span className="engine-dialog-icon"><Zap size={21} /></span><div><h2 id="engine-dialog-title">选择接口引擎</h2><p id="engine-dialog-description">接口状态由云端实时返回，智能路由会自动匹配平台专线。</p></div></div><div className="engine-dialog-list" role="radiogroup" aria-label="解析接口引擎"><button className={parseEngine === 'auto' ? 'is-selected' : ''} type="button" role="radio" aria-checked={parseEngine === 'auto'} onClick={() => { setParseEngine('auto'); setEngineDialogOpen(false) }}><span><Sparkles size={17} /></span><div><strong>智能路由</strong><small>自动匹配最佳接口与平台专线</small></div><em>推荐</em>{parseEngine === 'auto' && <Check size={16} />}</button>{parseEnginesLoading && !parseEngines.length && <div className="engine-dialog-state"><span className="spinner dark" />正在获取接口引擎…</div>}{parseEnginesError && !parseEngines.length && <div className="engine-dialog-state is-error"><AlertCircle size={17} /><span>{parseEnginesError}</span><button type="button" onClick={retryParseEngines}>重试</button></div>}{parseEngines.map((engine) => <button className={parseEngine === engine.key ? 'is-selected' : ''} key={engine.key} type="button" role="radio" aria-checked={parseEngine === engine.key} disabled={!engine.accessible} title={!engine.accessible ? engine.ban_reason || (engine.vip_only ? '仅会员可用' : '接口已停用') : engine.description} onClick={() => { setParseEngine(engine.key); setEngineDialogOpen(false) }}><span><Zap size={17} /></span><div><strong>{engine.name}</strong><small>{engine.description}</small></div>{engine.vip_only && <em>VIP</em>}{!engine.accessible && <em>{engine.banned ? '受限' : '停用'}</em>}{parseEngine === engine.key && <Check size={16} />}</button>)}</div><div className="confirm-dialog-actions"><button className="confirm-cancel" type="button" autoFocus onClick={() => setEngineDialogOpen(false)}>取消</button></div></section></div>}
       {exitConfirmDialog}
       {logoutConfirmOpen && <div className="confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLogoutConfirmOpen(false) }}><section className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-dialog-title" aria-describedby="logout-dialog-description"><span className="confirm-dialog-icon"><LogOut size={22} /></span><div className="confirm-dialog-copy"><h2 id="logout-dialog-title">确认退出登录？</h2><p id="logout-dialog-description">退出后将结束当前会话，下次使用需要重新输入账号和密码。</p></div><div className="confirm-dialog-actions"><button className="confirm-cancel" type="button" autoFocus onClick={() => setLogoutConfirmOpen(false)}>取消</button><button className="confirm-danger" type="button" onClick={logout}><LogOut size={15} />确认退出</button></div></section></div>}
@@ -2050,7 +2213,7 @@ function AlipayCashierFrame({ src }) {
   )
 }
 
-function VipPage({ user, onRefreshAccount }) {
+function VipPage({ user, onRefreshAccount, onRefreshUsage }) {
   const [plans, setPlans] = useState([])
   const [vipInfo, setVipInfo] = useState(null)
   const [records, setRecords] = useState([])
@@ -2098,6 +2261,7 @@ function VipPage({ user, onRefreshAccount }) {
 
   const refreshVipData = async (showLoading = true, activeOrder = paymentOrderRef.current) => {
     if (showLoading) setRefreshing(true)
+    if (showLoading) onRefreshUsage?.()
     try {
       const data = await loadVipData(user.id)
       applyVipData(data)

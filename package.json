@@ -1,8 +1,8 @@
 {
   "name": "clipfetch",
   "private": true,
-  "version": "1.1.4",
-  "buildNumber": 114,
+  "version": "1.1.5",
+  "buildNumber": 115,
   "license": "MIT",
   "type": "module",
   "scripts": {

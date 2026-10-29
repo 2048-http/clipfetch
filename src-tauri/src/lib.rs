@@ -404,6 +404,80 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn download_update(
+    app: tauri::AppHandle,
+    url: String,
+    version: Option<String>,
+) -> Result<String, String> {
+    let normalized = url.trim();
+    if !(normalized.starts_with("https://") || normalized.starts_with("http://")) {
+        return Err("更新地址必须是有效的 http(s) 地址".into());
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or_default();
+    let version = version
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "latest".into());
+    let version: String = version
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
+        .take(32)
+        .collect();
+    let version = if version.is_empty() { "latest" } else { &version };
+    let installer_path = std::env::temp_dir().join(format!(
+        "ClipFetch-update-{version}-{stamp}.exe"
+    ));
+
+    emit_download_progress(&app, "starting", 0, 1, None, Some("更新安装包".into()));
+
+    let mut command = Command::new("curl.exe");
+    command.args([
+        "--location",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "1",
+        "--connect-timeout",
+        "15",
+        "--user-agent",
+        "ClipFetch Updater",
+        "--output",
+    ])
+    .arg(&installer_path)
+    .arg(normalized);
+    hide_console(&mut command);
+
+    emit_download_progress(&app, "downloading", 0, 1, None, Some("更新安装包".into()));
+    let output = command
+        .output()
+        .map_err(|_| "系统未找到 curl.exe，无法下载更新安装包".to_string())?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&installer_path);
+        return Err(format!(
+            "更新安装包下载失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    emit_download_progress(&app, "installing", 1, 1, Some(100.0), Some("更新安装包".into()));
+    let mut installer = Command::new(&installer_path);
+    #[cfg(target_os = "windows")]
+    installer.arg("/CLOSEAPPLICATIONS");
+    installer
+        .spawn()
+        .map_err(|error| format!("无法启动更新安装程序：{error}"))?;
+
+    emit_download_progress(&app, "completed", 1, 1, Some(100.0), Some("更新安装包".into()));
+    Ok(installer_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 async fn parse_video(url: String) -> Result<VideoInfo, String> {
     validate_url(&url)?;
     let mut command = Command::new("yt-dlp");
@@ -582,6 +656,7 @@ pub fn run() {
             choose_download_directory,
             open_directory,
             open_url,
+            download_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipFetch");

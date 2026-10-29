@@ -1,6 +1,6 @@
 [package]
 name = "clipfetch"
-version = "1.1.4"
+version = "1.1.5"
 description = "ClipFetch short video parser desktop shell"
 authors = ["QStudio"]
 edition = "2021"

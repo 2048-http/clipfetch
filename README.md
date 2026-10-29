@@ -21,9 +21,9 @@ npm run dev
 
 ## Windows 客户端更新推送
 
-客户端使用自有服务器检查更新，不依赖 GitHub。管理员在后台的“Windows版本”页面上传 `.exe`、`.msi` 或 `.zip` 安装包并启用版本后，客户端登录时会静默检查；也可以在“设置 → 关于 ClipFetch”点击“检查更新”。发现新版本后，客户端在应用内展示版本号和更新内容，并打开后台生成的官方安装包地址。
+客户端使用自有服务器检查更新，不依赖 GitHub。管理员在后台的“Windows版本”页面上传安装包并启用版本后，客户端登录时会静默检查；也可以在“设置 → 关于 ClipFetch”点击“检查更新”。发现新版本后，客户端在应用内展示版本号和更新内容。点击“下载并安装”后，会直接在应用内下载 Windows EXE 安装包并启动安装向导。
 
-Windows 版本同时维护用户可见的版本号和递增的构建号：当前客户端版本为 `1.1.4`，构建号为 `114`。构建号只在准备正式打包 EXE 时按功能规模递增，普通开发改动不应修改它。后台 Windows 版本页面的 `version_name` 填版本号、`version_code` 填构建号；客户端接口为 `Q-api/check_win_update.php`，它读取后台 Windows 版本页面维护的 `win_versions` 表。
+Windows 版本同时维护用户可见的版本号和递增的构建号：当前客户端版本为 `1.1.5`，构建号为 `115`。构建号只在准备正式打包 EXE 时按功能规模递增，普通开发改动不应修改它。后台 Windows 版本页面的 `version_name` 填版本号、`version_code` 填构建号；客户端接口为 `Q-api/check_win_update.php`，它读取后台 Windows 版本页面维护的 `win_versions` 表。用户更新说明见 `CHANGELOG.md`。
 
 客户端“会员中心”读取 `Q-api/vip.php` 的套餐、会员状态和订单接口。积分兑换直接调用 `action=purchase`；在线支付先调用 `action=create_order` 创建订单。支付宝通过官方通道 `Q-api/payment/alipay.php?action=create_qr` 在应用内嵌入付款码，客户端自动检测服务端订单状态，异步回调负责开通权益。微信使用独立样式完整展示收款码，点击“我已支付”后调用 `Q-api/notify_wechat_paid.php` 发送邮件通知管理员核对。
 
