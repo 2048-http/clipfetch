@@ -29,11 +29,17 @@ export class VideoParseApiError extends Error {
   }
 }
 
-export function extractShareUrl(value) {
+export function extractShareUrls(value) {
   const text = String(value || '').trim()
-  const match = text.match(/https?:\/\/[^\s<>"']+/i)
-  if (!match) return ''
-  return match[0].replace(/[，。！？、；：）】》”’),.;:!?]+$/u, '')
+  const matches = text.match(/https?:\/\/[^\s<>"']+/gi) || []
+  const urls = matches
+    .map((item) => item.replace(/[，。！？、；：）】》”’),.;:!?]+$/u, ''))
+    .filter(Boolean)
+  return [...new Set(urls)]
+}
+
+export function extractShareUrl(value) {
+  return extractShareUrls(value)[0] || ''
 }
 
 function normalizeResult(data, sourceUrl) {

@@ -4,7 +4,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(target_os = "windows")]
@@ -254,37 +254,86 @@ fn image_extension(url: &str) -> &'static str {
     else { "jpg" }
 }
 
-fn download_remote_file(url: &str, file_path: &Path, error_label: &str) -> Result<(), String> {
-    let mut curl = Command::new("curl.exe");
-    curl.args([
-        "--location",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--retry",
-        "2",
-        "--retry-delay",
-        "1",
-        "--connect-timeout",
-        "15",
-        "--user-agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
-        "--output",
-    ])
-    .arg(file_path)
-    .arg(url);
-    hide_console(&mut curl);
-    let output = curl
-        .output()
-        .map_err(|_| format!("系统未找到 curl.exe，无法下载{error_label}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(file_path);
-        return Err(format!(
-            "{error_label}下载失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+fn media_referer(url: &str) -> Option<&'static str> {
+    let normalized = url.to_ascii_lowercase();
+    if normalized.contains("xhscdn.com") || normalized.contains("xiaohongshu.com") {
+        Some("https://www.xiaohongshu.com/")
+    } else if normalized.contains("douyin.com")
+        || normalized.contains("iesdouyin.com")
+        || normalized.contains("douyinvod.com")
+        || normalized.contains("byteimg.com")
+        || normalized.contains("bytedance.com") {
+        Some("https://www.douyin.com/")
+    } else if normalized.contains("kuaishou.com") || normalized.contains("kwimgs.com") {
+        Some("https://www.kuaishou.com/")
+    } else if normalized.contains("bilibili.com") || normalized.contains("bilivideo.com") {
+        Some("https://www.bilibili.com/")
+    } else {
+        None
     }
-    Ok(())
+}
+
+fn friendly_download_error(message: &str) -> String {
+    let normalized = message.to_ascii_lowercase();
+    if normalized.contains("schannel") || normalized.contains("initializesecuritycontext") {
+        "Windows 安全连接建立失败，请确认系统时间正确，并暂时关闭 HTTPS 代理后重试".into()
+    } else if normalized.contains("timed out") || normalized.contains("timeout") {
+        "连接媒体服务器超时，请检查网络后重试".into()
+    } else if normalized.contains("403") {
+        "媒体地址已失效或来源平台拒绝访问，请重新解析后再下载".into()
+    } else if message.trim().is_empty() {
+        "媒体服务器连接失败，请稍后重试".into()
+    } else {
+        message.trim().to_string()
+    }
+}
+
+fn download_remote_file(url: &str, file_path: &Path, error_label: &str) -> Result<(), String> {
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        let _ = fs::remove_file(file_path);
+        let mut curl = Command::new("curl.exe");
+        curl.args([
+            "--location",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--http1.1",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "--user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36",
+            "--header",
+            "Accept: */*",
+        ]);
+        #[cfg(target_os = "windows")]
+        curl.arg("--ssl-no-revoke");
+        if let Some(referer) = media_referer(url) {
+            curl.args(["--referer", referer]);
+        }
+        curl.arg("--output").arg(file_path).arg(url);
+        hide_console(&mut curl);
+
+        let output = curl
+            .output()
+            .map_err(|_| format!("系统未找到 curl.exe，无法下载{error_label}"))?;
+        let has_content = fs::metadata(file_path).map(|value| value.len() > 0).unwrap_or(false);
+        if output.status.success() && has_content {
+            return Ok(());
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(700 * (attempt + 1) as u64));
+        }
+    }
+
+    let _ = fs::remove_file(file_path);
+    Err(format!(
+        "{error_label}下载失败：{}",
+        friendly_download_error(&last_error)
+    ))
 }
 
 fn download_live_gif(url: &str, poster_url: Option<&str>, file_path: &Path) -> Result<(), String> {
@@ -599,24 +648,7 @@ async fn download_record_video(
         "mp4"
     };
     let file_path = available_file_path(&directory, &safe_file_name(&title), extension);
-    let mut command = Command::new("curl.exe");
-    command
-        .args([
-            "--location", "--fail", "--silent", "--show-error",
-            "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15",
-            "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
-            "--output",
-        ])
-        .arg(&file_path)
-        .arg(&url);
-    hide_console(&mut command);
-    let output = command
-        .output()
-        .map_err(|_| "系统未找到 curl.exe，无法下载视频".to_string())?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&file_path);
-        return Err(format!("视频下载失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
+    download_remote_file(&url, &file_path, "视频")?;
     emit_download_progress(&app, "completed", 1, 1, Some(100.0), Some("视频文件".into()));
     Ok(directory.to_string_lossy().into_owned())
 }
@@ -657,27 +689,8 @@ async fn download_files(
                 format!("第 {} 个动图保存失败：{error}", index + 1)
             })?;
         } else {
-            let mut command = Command::new("curl.exe");
-            command
-                .args([
-                    "--location", "--fail", "--silent", "--show-error",
-                    "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15",
-                    "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
-                    "--output",
-                ])
-                .arg(&file_path)
-                .arg(&file.url);
-            hide_console(&mut command);
-            let output = command
-                .output()
-                .map_err(|_| "系统未找到 curl.exe，无法下载图片".to_string())?;
-            if !output.status.success() {
-                return Err(format!(
-                    "第 {} 个媒体文件下载失败：{}",
-                    index + 1,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
+            let error_label = format!("第 {} 个媒体文件", index + 1);
+            download_remote_file(&file.url, &file_path, &error_label)?;
         }
         emit_download_progress(
             &app,

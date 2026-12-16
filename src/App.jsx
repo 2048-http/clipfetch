@@ -11,7 +11,7 @@ import { API_BASE_URL, checkQrLoginSession, createQrLoginSession, loginWithPassw
 import { getAccountProfile } from './lib/accountApi'
 import { deleteParseRecord, getParseRecord, getParseRecords } from './lib/parseRecordsApi'
 import { addFavorite, checkFavoriteIds, getFavorites, removeFavorite } from './lib/favoritesApi'
-import { extractShareUrl, getParseEngines, parseVideoLink } from './lib/videoParseApi'
+import { extractShareUrl, extractShareUrls, getParseEngines, parseVideoLink } from './lib/videoParseApi'
 import { hasParseSession } from './lib/parseService'
 import { cancelVipOrder, createAlipayPayment, createVipOrder, getVipInfo, getVipPlans, getVipRecords, notifyWechatPaid, purchaseVipWithPoints, queryAlipayPayment } from './lib/vipApi'
 import { LAST_PAGE_STORAGE_KEY, formatDownloadTitle, readSettings, resetSettings, writeSettings } from './lib/settings'
@@ -27,6 +27,7 @@ import './App.css'
 
 const navigation = [
   { id: 'home', label: '解析', icon: Home },
+  { id: 'batch', label: '批量解析', icon: ListVideo },
   { id: 'history', label: '解析记录', icon: History },
   { id: 'favorites', label: '收藏', icon: Heart },
   { id: 'vip', label: '会员中心', icon: Sparkles },
@@ -834,13 +835,22 @@ function App() {
   const [accountProfileError, setAccountProfileError] = useState('')
   const [active, setActive] = useState(() => {
     const savedPage = window.localStorage.getItem(LAST_PAGE_STORAGE_KEY)
-    return settings.rememberLastPage && ['home', 'history', 'favorites', 'vip', 'settings'].includes(savedPage) ? savedPage : 'home'
+    return settings.rememberLastPage && ['home', 'batch', 'history', 'favorites', 'vip', 'settings'].includes(savedPage) ? savedPage : 'home'
   })
   const [url, setUrl] = useState('')
+  const [batchUrl, setBatchUrl] = useState('')
   const [result, setResult] = useState(null)
+  const [batchResults, setBatchResults] = useState([])
+  const [batchTotal, setBatchTotal] = useState(0)
+  const [selectedBatchIndex, setSelectedBatchIndex] = useState(null)
+  const [batchDownloadOpen, setBatchDownloadOpen] = useState(false)
+  const [batchDownloadSelection, setBatchDownloadSelection] = useState([])
+  const [batchAction, setBatchAction] = useState(null)
   const [history, setHistory] = useState([])
   const [notice, setNotice] = useState(null)
+  const [batchNotice, setBatchNotice] = useState(null)
   const [isParsing, setIsParsing] = useState(false)
+  const [parseMode, setParseMode] = useState(null)
   const [parseEngine, setParseEngine] = useState('auto')
   const [parseEngines, setParseEngines] = useState([])
   const [parseEnginesLoading, setParseEnginesLoading] = useState(Boolean(user))
@@ -904,6 +914,7 @@ function App() {
     }
   }, [])
 
+  const batchInputUrls = useMemo(() => extractShareUrls(batchUrl), [batchUrl])
   const selectedPlatform = useMemo(() => detectPlatform(url), [url])
   const activeParseEngine = parseEngines.find((engine) => engine.key === parseEngine)
   const favoriteCheckIds = useMemo(() => [...new Set([
@@ -1067,38 +1078,95 @@ function App() {
     setAccountProfileLoading(false)
   }
 
-  const parseVideo = async () => {
+  const startParsing = async (mode) => {
+    const isBatch = mode === 'batch'
+    const setCurrentNotice = isBatch ? setBatchNotice : setNotice
     if (isParsing) {
-      parseControllerRef.current?.abort()
+      if (parseMode === mode) parseControllerRef.current?.abort()
+      else setCurrentNotice({ type: 'error', text: '已有解析任务正在进行，请完成或取消后再试' })
       return
     }
-    const sourceUrl = extractShareUrl(url)
-    if (!sourceUrl) {
-      setNotice({ type: 'error', text: '请先粘贴一个短视频链接' })
+    const sourceUrls = extractShareUrls(isBatch ? batchUrl : url)
+    if (!sourceUrls.length) {
+      setCurrentNotice({ type: 'error', text: isBatch ? '请先粘贴需要批量处理的链接' : '请先粘贴一个短视频链接' })
+      return
+    }
+    if (!isBatch && sourceUrls.length > 1) {
+      setCurrentNotice({ type: 'error', text: '单条解析页面一次仅支持一个链接，请前往“批量解析”页面' })
+      return
+    }
+    if (isBatch && sourceUrls.length > 10) {
+      setCurrentNotice({ type: 'error', text: `一次最多解析 10 条链接，当前识别到 ${sourceUrls.length} 条` })
       return
     }
     const controller = new AbortController()
     parseControllerRef.current = controller
-    setUrl(sourceUrl)
+    if (isBatch) setBatchUrl(sourceUrls.join('\n'))
+    else setUrl(sourceUrls[0])
     setIsParsing(true)
-    setResult(null)
-    setResultAction(null)
-    setNotice({ type: 'loading', text: `正在通过${activeParseEngine?.name || '智能路由'}解析${detectPlatform(sourceUrl) === '自动识别平台' ? '分享内容' : detectPlatform(sourceUrl)}…` })
+    setParseMode(mode)
+    if (isBatch) {
+      setBatchResults([])
+      setBatchTotal(sourceUrls.length)
+      setSelectedBatchIndex(null)
+      setBatchDownloadOpen(false)
+      setBatchDownloadSelection([])
+      setBatchAction(null)
+    } else {
+      setResult(null)
+      setResultAction(null)
+    }
+    setCurrentNotice({ type: 'loading', text: isBatch
+      ? `正在通过${activeParseEngine?.name || '智能路由'}批量解析 ${sourceUrls.length} 条链接…`
+      : `正在通过${activeParseEngine?.name || '智能路由'}解析${detectPlatform(sourceUrls[0]) === '自动识别平台' ? '分享内容' : detectPlatform(sourceUrls[0])}…` })
+    const knownSourceUrls = new Set(history.map((item) => item.sourceUrl).filter(Boolean))
+    let completedCount = 0
+    let successCount = 0
+    let failureCount = 0
     try {
-      const item = await parseVideoLink(user.id, sourceUrl, { signal: controller.signal, engine: parseEngine, engines: parseEngines })
-      setResult(item)
-      setHistory((items) => [item, ...items.filter((record) => record.sourceUrl !== item.sourceUrl)].slice(0, RECORDS_PAGE_SIZE))
-      if (!history.some((record) => record.sourceUrl === item.sourceUrl)) setRecordsTotal((total) => total + 1)
-      const mediaSummary = item.mediaType === 'image'
-        ? `${item.images.length} 张图片${item.hasLivePhotos ? `，含 ${item.liveVideos.filter(Boolean).length} 个动态片段` : ''}`
-        : item.resolution ? `${item.resolution} 高清视频` : '最高可用画质视频'
-      setNotice({ type: 'success', text: `解析完成，已获取${mediaSummary}` })
+      if (isBatch) {
+        for (let index = 0; index < sourceUrls.length; index += 1) {
+          const sourceUrl = sourceUrls[index]
+          try {
+            const item = await parseVideoLink(user.id, sourceUrl, { signal: controller.signal, engine: parseEngine, engines: parseEngines })
+            successCount += 1
+            if (!knownSourceUrls.has(item.sourceUrl)) {
+              knownSourceUrls.add(item.sourceUrl)
+              setRecordsTotal((total) => total + 1)
+            }
+            setHistory((items) => [item, ...items.filter((record) => record.sourceUrl !== item.sourceUrl)].slice(0, RECORDS_PAGE_SIZE))
+            setBatchResults((items) => [...items, { url: sourceUrl, result: item, error: '' }])
+          } catch (error) {
+            if (error?.name === 'AbortError') throw error
+            failureCount += 1
+            setBatchResults((items) => [...items, { url: sourceUrl, result: null, error: error instanceof Error ? error.message : '解析失败，请稍后重试' }])
+          }
+          completedCount += 1
+          setBatchNotice({ type: 'loading', text: `正在批量解析，已完成 ${completedCount}/${sourceUrls.length} 条…` })
+        }
+        setBatchNotice({
+          type: successCount ? 'success' : 'error',
+          text: failureCount ? `批量解析完成：成功 ${successCount} 条，失败 ${failureCount} 条` : `批量解析完成，${successCount} 条内容均已就绪`,
+        })
+      } else {
+        const item = await parseVideoLink(user.id, sourceUrls[0], { signal: controller.signal, engine: parseEngine, engines: parseEngines })
+        setResult(item)
+        setHistory((items) => [item, ...items.filter((record) => record.sourceUrl !== item.sourceUrl)].slice(0, RECORDS_PAGE_SIZE))
+        if (!knownSourceUrls.has(item.sourceUrl)) setRecordsTotal((total) => total + 1)
+        const mediaSummary = item.mediaType === 'image'
+          ? `${item.images.length} 张图片${item.hasLivePhotos ? `，含 ${item.liveVideos.filter(Boolean).length} 个动态片段` : ''}`
+          : item.resolution ? `${item.resolution} 高清视频` : '最高可用画质视频'
+        setNotice({ type: 'success', text: `解析完成，已获取${mediaSummary}` })
+      }
     } catch (error) {
-      if (error?.name === 'AbortError') setNotice({ type: 'cancelled', text: '已取消本次解析，链接仍保留在输入框中' })
-      else setNotice({ type: 'error', text: error instanceof Error ? error.message : '解析失败，请稍后重试' })
+      if (error?.name === 'AbortError') setCurrentNotice({ type: 'cancelled', text: isBatch && completedCount ? `已取消批量解析，保留已完成的 ${completedCount} 条结果` : '已取消本次解析，链接仍保留在输入框中' })
+      else setCurrentNotice({ type: 'error', text: error instanceof Error ? error.message : '解析失败，请稍后重试' })
     } finally {
-      if (parseControllerRef.current === controller) parseControllerRef.current = null
-      setIsParsing(false)
+      if (parseControllerRef.current === controller) {
+        parseControllerRef.current = null
+        setIsParsing(false)
+        setParseMode(null)
+      }
       refreshDailyUsage()
     }
   }
@@ -1123,6 +1191,37 @@ function App() {
       setResultAction(null)
     }
     if (notice?.type === 'error' || notice?.type === 'cancelled' || notice?.type === 'success') setNotice(null)
+  }
+
+  const pasteBatchLinks = async () => {
+    try {
+      const clipboardText = await navigator.clipboard.readText()
+      if (!clipboardText.trim()) throw new Error('剪贴板中没有内容')
+      setBatchUrl(clipboardText)
+      setBatchResults([])
+      setBatchTotal(0)
+      setSelectedBatchIndex(null)
+      setBatchAction(null)
+      setBatchNotice(null)
+    } catch {
+      setBatchNotice({ type: 'error', text: '无法读取剪贴板，请直接按 Ctrl + V 粘贴链接' })
+    }
+  }
+
+  const updateBatchUrl = (nextUrl) => {
+    setBatchUrl(nextUrl)
+    if (batchTotal > 0) {
+      setBatchResults([])
+      setBatchTotal(0)
+      setSelectedBatchIndex(null)
+      setBatchDownloadOpen(false)
+      setBatchAction(null)
+    }
+    if (batchNotice?.type === 'error' || batchNotice?.type === 'cancelled' || batchNotice?.type === 'success') setBatchNotice(null)
+  }
+
+  const removeBatchUrl = (targetUrl) => {
+    updateBatchUrl(batchInputUrls.filter((item) => item !== targetUrl).join('\n'))
   }
 
   const favoriteKey = (record) => record?.isRemote === false ? `url:${record.sourceUrl}` : `id:${record?.id}`
@@ -1168,6 +1267,7 @@ function App() {
         setFavoritesTotalPages((pages) => Math.max(pages, Math.ceil((favoritesTotal + 1) / 20)))
         if (record.sourceUrl) {
           setResult((current) => current?.sourceUrl === record.sourceUrl ? { ...current, id: saved.recordId, isRemote: true } : current)
+          setBatchResults((items) => items.map((item) => item.result?.sourceUrl === record.sourceUrl ? { ...item, result: { ...item.result, id: saved.recordId, isRemote: true } } : item))
           setHistory((items) => items.map((item) => item.sourceUrl === record.sourceUrl ? { ...item, id: saved.recordId, isRemote: true } : item))
           setRecordDetail((current) => current?.sourceUrl === record.sourceUrl ? { ...current, id: saved.recordId, isRemote: true } : current)
         }
@@ -1207,6 +1307,11 @@ function App() {
     setParseEngines([])
     setParseEnginesLoading(true)
     setParseEnginesError('')
+    setBatchResults([])
+    setBatchTotal(0)
+    setSelectedBatchIndex(null)
+    setBatchDownloadOpen(false)
+    setBatchNotice(null)
     setUser(nextUser)
   }
 
@@ -1241,6 +1346,17 @@ function App() {
     setParseEnginesLoading(false)
     setParseEnginesError('')
     setEngineDialogOpen(false)
+    setUrl('')
+    setBatchUrl('')
+    setResult(null)
+    setBatchResults([])
+    setBatchTotal(0)
+    setSelectedBatchIndex(null)
+    setBatchDownloadOpen(false)
+    setBatchDownloadSelection([])
+    setBatchAction(null)
+    setBatchNotice(null)
+    setParseMode(null)
     setActive('home')
     detailRequestId.current += 1
     setRecordDetail(null)
@@ -1296,7 +1412,7 @@ function App() {
     }
   }
 
-  const downloadRecord = async (record, selection = {}, setAction = setRecordAction) => {
+  const downloadRecord = async (record, selection = {}, setAction = setRecordAction, options = {}) => {
     if (!record || downloadBusyRef.current) return false
     downloadBusyRef.current = true
     setAction({ type: 'loading', text: '正在保存媒体文件…' })
@@ -1372,7 +1488,7 @@ function App() {
       const savedDirectories = [...new Set(directories)].join('、')
       let openDirectoryFailed = false
       let openDirectoryError = ''
-      if (settings.openAfterDownload && directories[0]) {
+      if (settings.openAfterDownload && options.openAfterDownload !== false && directories[0]) {
         try {
           await invoke('open_directory', { path: directories[0] })
         } catch (error) {
@@ -1401,8 +1517,55 @@ function App() {
   const downloadResult = async (record, selection) => {
     const saved = await downloadRecord(record, selection, setResultAction)
     if (!saved) return
-    setResult((current) => current?.id === record.id ? { ...current, status: 'downloaded' } : current)
-    setHistory((items) => items.map((item) => item.id === record.id ? { ...item, status: 'downloaded' } : item))
+    setResult((current) => current?.sourceUrl === record.sourceUrl ? { ...current, status: 'downloaded' } : current)
+    setBatchResults((items) => items.map((item) => item.result?.sourceUrl === record.sourceUrl ? { ...item, result: { ...item.result, status: 'downloaded' } } : item))
+    setHistory((items) => items.map((item) => item.sourceUrl === record.sourceUrl ? { ...item, status: 'downloaded' } : item))
+  }
+
+  const downloadBatchItem = async (record, selection) => {
+    const saved = await downloadRecord(record, selection, setBatchAction)
+    if (!saved) return
+    setBatchResults((items) => items.map((item) => item.result?.sourceUrl === record.sourceUrl ? { ...item, result: { ...item.result, status: 'downloaded' } } : item))
+    setHistory((items) => items.map((item) => item.sourceUrl === record.sourceUrl ? { ...item, status: 'downloaded' } : item))
+  }
+
+  const openBatchDownload = () => {
+    const successfulIndices = batchResults.map((item, index) => item.result ? index : -1).filter((index) => index >= 0)
+    setBatchDownloadSelection(successfulIndices)
+    setBatchAction(null)
+    setBatchDownloadOpen(true)
+  }
+
+  const toggleBatchDownloadItem = (index) => {
+    setBatchDownloadSelection((items) => items.includes(index) ? items.filter((item) => item !== index) : [...items, index].sort((a, b) => a - b))
+  }
+
+  const downloadBatchResults = async () => {
+    const selectedItems = batchDownloadSelection.map((index) => ({ index, record: batchResults[index]?.result })).filter((item) => item.record)
+    if (!selectedItems.length) return
+    setBatchDownloadOpen(false)
+    setBatchAction({ type: 'loading', text: `准备批量保存 ${selectedItems.length} 条内容…` })
+    let savedCount = 0
+    let failedCount = 0
+    for (let position = 0; position < selectedItems.length; position += 1) {
+      const { record } = selectedItems[position]
+      const selection = record.mediaType === 'image' ? { images: true } : { video: true }
+      const saved = await downloadRecord(record, selection, (action) => {
+        if (action.type === 'loading') setBatchAction({ type: 'loading', text: `正在保存 ${position + 1}/${selectedItems.length}：${record.title}` })
+        if (action.type === 'error') setBatchAction({ type: 'error', text: `${record.title}：${action.text}` })
+      }, { openAfterDownload: position === selectedItems.length - 1 })
+      if (saved) {
+        savedCount += 1
+        setBatchResults((items) => items.map((item) => item.result?.sourceUrl === record.sourceUrl ? { ...item, result: { ...item.result, status: 'downloaded' } } : item))
+        setHistory((items) => items.map((item) => item.sourceUrl === record.sourceUrl ? { ...item, status: 'downloaded' } : item))
+      } else {
+        failedCount += 1
+      }
+    }
+    setBatchAction({
+      type: failedCount ? 'error' : 'success',
+      text: failedCount ? `批量下载完成：成功 ${savedCount} 条，失败 ${failedCount} 条` : `批量下载完成，已保存 ${savedCount} 条内容`,
+    })
   }
 
   const copyRecordSource = async (record, setAction = setRecordAction) => {
@@ -1694,7 +1857,7 @@ function App() {
 
       <main className="workspace">
         <header className="topbar">
-          <div><h1>{active === 'home' ? '视频解析' : active === 'history' ? '解析记录' : active === 'record' ? '记录详情' : active === 'favorites' ? '我的收藏' : active === 'vip' ? '会员中心' : '应用设置'}</h1><p>{active === 'home' ? '从分享链接提取清晰、无水印的视频' : active === 'history' ? '查看当前账号最近解析完成的内容' : active === 'record' ? '观看并保存这条记录中的媒体内容' : active === 'favorites' ? '集中查看你保存的视频' : active === 'vip' ? '升级会员，解锁更高额度和高清保存能力' : '设置下载与应用行为'}</p></div>
+          <div><h1>{active === 'home' ? '视频解析' : active === 'batch' ? '批量解析' : active === 'history' ? '解析记录' : active === 'record' ? '记录详情' : active === 'favorites' ? '我的收藏' : active === 'vip' ? '会员中心' : '应用设置'}</h1><p>{active === 'home' ? '从单条分享链接提取清晰、无水印的媒体' : active === 'batch' ? '一次处理最多 10 条分享链接，并集中下载结果' : active === 'history' ? '查看当前账号最近解析完成的内容' : active === 'record' ? '观看并保存这条记录中的媒体内容' : active === 'favorites' ? '集中查看你保存的视频' : active === 'vip' ? '升级会员，解锁更高额度和高清保存能力' : '设置下载与应用行为'}</p></div>
           <div className="topbar-actions">
             <button className="topbar-usage" type="button" aria-haspopup="dialog" aria-expanded={dailyUsageOpen} title="查看今日解析与下载额度" onClick={() => { setDailyUsageOpen(true); refreshDailyUsage() }}><span className="topbar-usage-icon"><Gauge size={19} /></span><span className="topbar-usage-copy"><strong>今日额度</strong><small>查看使用情况</small></span><ChevronRight size={13} /></button>
             <button className={`engine-status${parseEnginesError ? ' is-error' : ''}`} type="button" aria-haspopup="dialog" aria-expanded={engineDialogOpen} title={parseEnginesError || '点击切换解析接口引擎'} onClick={() => { setEngineDialogOpen(true); if (parseEnginesError) retryParseEngines() }}><span /><div><strong>{parseEnginesError ? '引擎列表加载失败' : '解析服务可用'}</strong><small>{parseEnginesLoading ? '正在读取接口引擎' : activeParseEngine ? `${activeParseEngine.name} · ${activeParseEngine.description}` : '智能路由 · 自动匹配'}</small></div><ChevronRight className="engine-status-chevron" size={14} /></button><button className="account-chip" type="button" aria-label="查看账号全部信息" title="查看账号全部信息" onClick={openAccountProfile}><UserAvatar user={user} /><span className="account-chip-copy"><strong>{user.name}</strong><small>{user.email || `UID ${user.uid}`}</small></span><ChevronRight className="account-chip-arrow" size={15} /></button><button className="topbar-logout" type="button" aria-label="退出登录" title="退出登录" onClick={() => setLogoutConfirmOpen(true)}><LogOut size={17} /></button>
@@ -1707,10 +1870,10 @@ function App() {
               <div className="parse-heading"><span className="sparkle"><Sparkles size={17} /></span><div><h2>粘贴视频分享链接</h2><p>自动识别平台，并优先获取最高可用清晰度</p></div></div>
               <div className={`link-field ${notice?.type === 'error' ? 'has-error' : ''}`}>
                 <Link2 size={20} strokeWidth={1.8} />
-                <input aria-label="视频链接" value={url} onChange={(event) => updateUrl(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && !isParsing && parseVideo()} placeholder="粘贴分享链接或包含链接的整段分享文案" />
+                <input aria-label="视频链接" value={url} onChange={(event) => updateUrl(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && !isParsing && startParsing('single')} placeholder="粘贴一条分享链接或包含链接的整段分享文案" />
                 {!url && <button className="paste-link" aria-label="粘贴链接" title="从剪贴板粘贴" type="button" onClick={pasteLink}><ClipboardPaste size={15} />粘贴</button>}
-                {url && !isParsing && <button className="clear-link" aria-label="清空链接" type="button" onClick={() => { setUrl(''); setResult(null); setResultAction(null); setNotice(null) }}><X size={16} /></button>}
-                <button className={`parse-action ${isParsing ? 'is-cancel' : ''}`} type="button" onClick={parseVideo}>{isParsing ? <><X size={16} />取消解析</> : <>开始解析<ArrowRight size={17} /></>}</button>
+                {url && !(isParsing && parseMode === 'single') && <button className="clear-link" aria-label="清空链接" type="button" onClick={() => { setUrl(''); setResult(null); setResultAction(null); setNotice(null) }}><X size={16} /></button>}
+                <button className={`parse-action ${isParsing && parseMode === 'single' ? 'is-cancel' : ''}`} type="button" onClick={() => startParsing('single')}>{isParsing && parseMode === 'single' ? <><X size={16} />取消解析</> : <>开始解析<ArrowRight size={17} /></>}</button>
               </div>
               <div className="parse-meta"><span><ShieldCheck size={14} />仅用于解析媒体，结果自动同步至当前账号</span><span className={`platform-detected ${extractShareUrl(url) ? 'is-detected' : ''}`}>{selectedPlatform}</span></div>
               {notice && <div className={`notice is-${notice.type}`} role={notice.type === 'error' ? 'alert' : 'status'}>{notice.type === 'success' ? <CheckCircle2 size={16} /> : notice.type === 'error' ? <X size={16} /> : notice.type === 'cancelled' ? <AlertCircle size={16} /> : <span className="spinner dark" />}{notice.text}</div>}
@@ -1736,6 +1899,41 @@ function App() {
           </div>
         )}
 
+        {active === 'batch' && (
+          <div className="home-page batch-page">
+            <div className="batch-workspace-grid">
+              <section className={`batch-compose-card ${batchNotice?.type === 'error' ? 'has-error' : ''}`}>
+                <header className="batch-card-heading"><span>01</span><div><h3>添加解析链接</h3><p>每行一条，或直接粘贴包含多个链接的分享文案</p></div><div className={`batch-limit-pill ${batchInputUrls.length > 10 ? 'is-over' : ''}`}><strong>{batchInputUrls.length}</strong><span>/ 10</span><small>条链接</small></div></header>
+                <div className="batch-editor-toolbar"><span><Link2 size={13} />链接输入区</span><div><button type="button" onClick={pasteBatchLinks}><ClipboardPaste size={13} />从剪贴板粘贴</button><button type="button" disabled={!batchUrl || (isParsing && parseMode === 'batch')} onClick={() => { setBatchUrl(''); setBatchResults([]); setBatchTotal(0); setSelectedBatchIndex(null); setBatchDownloadOpen(false); setBatchAction(null); setBatchNotice(null) }}><Trash2 size={13} />清空</button></div></div>
+                <div className="batch-editor-shell"><textarea aria-label="批量解析链接" value={batchUrl} onChange={(event) => updateBatchUrl(event.target.value)} placeholder={'在这里粘贴链接，例如：\nhttps://v.douyin.com/...\nhttps://www.xiaohongshu.com/...'} /><span className="batch-editor-corner"><ListVideo size={15} /></span></div>
+                <div className="batch-capacity"><div><span style={{ width: `${Math.min(100, batchInputUrls.length * 10)}%` }} /></div><small>{batchInputUrls.length > 10 ? `超出 ${batchInputUrls.length - 10} 条，请移除后开始` : batchInputUrls.length ? `还可添加 ${10 - batchInputUrls.length} 条链接` : '最多可添加 10 条链接'}</small></div>
+                <button className={`batch-primary-action ${isParsing && parseMode === 'batch' ? 'is-cancel' : ''}`} type="button" disabled={(isParsing && parseMode !== 'batch') || (!isParsing && (!batchInputUrls.length || batchInputUrls.length > 10))} onClick={() => startParsing('batch')}>{isParsing && parseMode === 'batch' ? <><X size={17} />取消当前批量任务</> : <><Sparkles size={17} />{batchInputUrls.length ? `开始解析 ${batchInputUrls.length} 条链接` : '添加链接后开始解析'}<ArrowRight size={17} /></>}</button>
+                <footer><ShieldCheck size={13} /><span>链接只用于媒体解析，成功结果会同步到当前账号的解析记录。</span></footer>
+              </section>
+
+              <section className="batch-queue-card">
+                <header className="batch-card-heading"><span>02</span><div><h3>确认任务队列</h3><p>解析前检查平台与链接，点击右侧按钮可移除单条</p></div><em>{batchInputUrls.length ? `${batchInputUrls.length} 个任务` : '空队列'}</em></header>
+                <div className="batch-queue-list">
+                  {batchInputUrls.length ? batchInputUrls.map((itemUrl, index) => {
+                    const completed = batchResults[index]
+                    const activeItem = isParsing && parseMode === 'batch' && batchResults.length === index
+                    const state = completed?.result ? 'success' : completed?.error ? 'error' : activeItem ? 'active' : 'pending'
+                    return <div className={`batch-queue-item is-${state}`} key={`${itemUrl}-${index}`}><span className="batch-queue-index">{String(index + 1).padStart(2, '0')}</span><span className="batch-queue-platform"><i /><strong>{detectPlatform(itemUrl)}</strong><small>{itemUrl}</small></span><span className="batch-queue-state">{state === 'success' ? <CheckCircle2 size={14} /> : state === 'error' ? <AlertCircle size={14} /> : state === 'active' ? <span className="spinner dark" /> : <Clock3 size={14} />}{state === 'success' ? '完成' : state === 'error' ? '失败' : state === 'active' ? '解析中' : '待处理'}</span>{!(isParsing && parseMode === 'batch') && <button type="button" aria-label={`移除第 ${index + 1} 条链接`} onClick={() => removeBatchUrl(itemUrl)}><X size={14} /></button>}</div>
+                  }) : <div className="batch-queue-empty"><span><Link2 size={23} /></span><strong>等待添加链接</strong><p>识别到的链接会自动排列在这里，方便开始前检查。</p></div>}
+                </div>
+                <footer><span><i className="is-pending" />待处理</span><span><i className="is-active" />解析中</span><span><i className="is-success" />已完成</span><span><i className="is-error" />失败</span></footer>
+              </section>
+            </div>
+
+            {batchNotice && <div className={`batch-workspace-notice is-${batchNotice.type}`} role={batchNotice.type === 'error' ? 'alert' : 'status'}><span>{batchNotice.type === 'success' ? <CheckCircle2 size={17} /> : batchNotice.type === 'error' ? <AlertCircle size={17} /> : batchNotice.type === 'cancelled' ? <X size={17} /> : <span className="spinner dark" />}</span><div><strong>{batchNotice.type === 'loading' ? '任务正在执行' : batchNotice.type === 'success' ? '任务处理完成' : batchNotice.type === 'cancelled' ? '任务已取消' : '需要处理'}</strong><p>{batchNotice.text}</p></div></div>}
+
+            <section className={`batch-result-panel ${batchTotal > 0 ? 'has-result' : ''}`}>
+              <header className="batch-result-heading"><span><FolderDown size={19} /></span><div><small>03 · 解析结果</small><h3>{batchTotal > 0 ? `已完成 ${batchResults.length}/${batchTotal} 条任务` : '等待任务开始'}</h3></div>{batchTotal > 0 && <StatusPill status={isParsing && parseMode === 'batch' ? 'processing' : batchResults.some((item) => item.error) ? 'error' : 'ready'} />}</header>
+              {batchTotal > 0 ? <BatchParseResults items={batchResults} total={batchTotal} isParsing={isParsing && parseMode === 'batch'} selectedIndex={selectedBatchIndex} action={batchAction} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} autoplayMotion={settings.autoplayMotion && !settings.reduceMotion} onSelect={(index) => { setSelectedBatchIndex((current) => current === index ? null : index); setBatchAction(null) }} onBatchDownload={openBatchDownload} onDownload={downloadBatchItem} onCopySource={(record) => copyRecordSource(record, setBatchAction)} onCopyCover={async (record) => { try { await navigator.clipboard.writeText(record.thumbnail); setBatchAction({ type: 'success', text: '高清封面链接已复制' }) } catch { setBatchAction({ type: 'error', text: '复制封面链接失败，请稍后重试' }) } }} onFavorite={toggleFavorite} onReset={() => { setBatchResults([]); setBatchTotal(0); setSelectedBatchIndex(null); setBatchAction(null); setBatchNotice(null) }} /> : <div className="batch-result-empty"><span><ListVideo size={29} /></span><div><strong>尚未开始批量解析</strong><p>任务完成后会生成媒体卡片，可查看详情、单独保存或选择多个作品批量下载。</p></div><div className="batch-result-empty-steps"><span><b>1</b>添加链接</span><i /><span><b>2</b>确认队列</span><i /><span><b>3</b>查看结果</span></div></div>}
+            </section>
+          </div>
+        )}
+
         {active === 'history' && <LibraryPage grid title="全部解析记录" description={recordsLoading && !history.length ? '正在同步解析记录…' : `共 ${recordsTotal} 条解析记录`} items={history} loading={recordsLoading} error={recordsError} onRetry={refreshRecords} onOpen={openRecord} onUse={useRecordLink} onDelete={requestDeleteRecord} onFavorite={toggleFavorite} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} page={recordsPage} totalPages={recordsTotalPages} onPageChange={changeRecordsPage} />}
         {active === 'record' && <RecordDetailPage key={recordDetail ? `${recordDetail.id}-${recordDetail.images?.length || 0}-${recordDetail.liveVideos?.length || 0}` : 'record-loading'} record={recordDetail} loading={recordDetailLoading} error={recordDetailError} action={recordAction} onBack={() => setActive('history')} onRetry={() => openRecord(recordDetail)} onDownload={downloadRecord} onCopySource={copyRecordSource} onFavorite={toggleFavorite} isFavorite={recordDetail ? favoriteIds.includes(recordDetail.id) : false} favoritePending={recordDetail ? favoritePendingKeys.includes(favoriteKey(recordDetail)) : false} autoplayMotion={settings.autoplayMotion && !settings.reduceMotion} />}
         {active === 'favorites' && <LibraryPage title="我的收藏" description={favoritesLoading && !favoriteItems.length ? '正在同步收藏…' : `共 ${favoritesTotal} 个收藏`} items={favoriteItems} loading={favoritesLoading} error={favoritesError} onRetry={refreshFavorites} refreshLabel="刷新收藏" onOpen={openRecord} onUse={useRecordLink} onDelete={requestDeleteRecord} onFavorite={toggleFavorite} favoriteIds={favoriteIds} favoritePendingKeys={favoritePendingKeys} page={favoritesPage} totalPages={favoritesTotalPages} onPageChange={changeFavoritesPage} emptyIcon={Heart} emptyTitle="收藏夹还是空的" emptyText="解析内容后点击收藏按钮，常用内容会同步保存在当前账号下。" emptyAction="去解析视频" onEmptyAction={() => setActive('home')} />}
@@ -1745,6 +1943,7 @@ function App() {
       {favoriteNotice && <div className={`favorite-toast is-${favoriteNotice.type}`} role={favoriteNotice.type === 'error' ? 'alert' : 'status'}>{favoriteNotice.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}<span>{favoriteNotice.text}</span></div>}
       {accountProfileOpen && <AccountProfileModal profile={accountProfile} loading={accountProfileLoading} error={accountProfileError} onClose={closeAccountProfile} onRetry={loadAccountProfile} />}
       {dailyUsageOpen && <DailyUsageModal usage={dailyUsage} loading={dailyUsageLoading} error={dailyUsageError} onRefresh={refreshDailyUsage} onOpenChange={setDailyUsageOpen} onUpgrade={() => { setDailyUsageOpen(false); setActive('vip') }} />}
+      {batchDownloadOpen && <BatchDownloadDialog items={batchResults} selectedIndices={batchDownloadSelection} onToggle={toggleBatchDownloadItem} onToggleAll={() => { const successful = batchResults.map((item, index) => item.result ? index : -1).filter((index) => index >= 0); setBatchDownloadSelection((current) => current.length === successful.length ? [] : successful) }} onClose={() => setBatchDownloadOpen(false)} onConfirm={downloadBatchResults} />}
       {engineDialogOpen && <div className="confirm-backdrop engine-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEngineDialogOpen(false) }}><section className="confirm-dialog engine-dialog" role="dialog" aria-modal="true" aria-labelledby="engine-dialog-title" aria-describedby="engine-dialog-description"><div className="engine-dialog-header"><span className="engine-dialog-icon"><Zap size={21} /></span><div><h2 id="engine-dialog-title">选择接口引擎</h2><p id="engine-dialog-description">接口状态由云端实时返回，智能路由会自动匹配平台专线。</p></div></div><div className="engine-dialog-list" role="radiogroup" aria-label="解析接口引擎"><button className={parseEngine === 'auto' ? 'is-selected' : ''} type="button" role="radio" aria-checked={parseEngine === 'auto'} onClick={() => { setParseEngine('auto'); setEngineDialogOpen(false) }}><span><Sparkles size={17} /></span><div><strong>智能路由</strong><small>自动匹配最佳接口与平台专线</small></div><em>推荐</em>{parseEngine === 'auto' && <Check size={16} />}</button>{parseEnginesLoading && !parseEngines.length && <div className="engine-dialog-state"><span className="spinner dark" />正在获取接口引擎…</div>}{parseEnginesError && !parseEngines.length && <div className="engine-dialog-state is-error"><AlertCircle size={17} /><span>{parseEnginesError}</span><button type="button" onClick={retryParseEngines}>重试</button></div>}{parseEngines.map((engine) => <button className={parseEngine === engine.key ? 'is-selected' : ''} key={engine.key} type="button" role="radio" aria-checked={parseEngine === engine.key} disabled={!engine.accessible} title={!engine.accessible ? engine.ban_reason || (engine.vip_only ? '仅会员可用' : '接口已停用') : engine.description} onClick={() => { setParseEngine(engine.key); setEngineDialogOpen(false) }}><span><Zap size={17} /></span><div><strong>{engine.name}</strong><small>{engine.description}</small></div>{engine.vip_only && <em>VIP</em>}{!engine.accessible && <em>{engine.banned ? '受限' : '停用'}</em>}{parseEngine === engine.key && <Check size={16} />}</button>)}</div><div className="confirm-dialog-actions"><button className="confirm-cancel" type="button" autoFocus onClick={() => setEngineDialogOpen(false)}>取消</button></div></section></div>}
       {exitConfirmDialog}
       {logoutConfirmOpen && <div className="confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLogoutConfirmOpen(false) }}><section className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-dialog-title" aria-describedby="logout-dialog-description"><span className="confirm-dialog-icon"><LogOut size={22} /></span><div className="confirm-dialog-copy"><h2 id="logout-dialog-title">确认退出登录？</h2><p id="logout-dialog-description">退出后将结束当前会话，下次使用需要重新输入账号和密码。</p></div><div className="confirm-dialog-actions"><button className="confirm-cancel" type="button" autoFocus onClick={() => setLogoutConfirmOpen(false)}>取消</button><button className="confirm-danger" type="button" onClick={logout}><LogOut size={15} />确认退出</button></div></section></div>}
@@ -1770,6 +1969,96 @@ function RecentRecords({ items, loading, error, onRetry, onOpen }) {
     return <div className="recent-state"><History size={23} /><strong>还没有解析记录</strong><p>成功解析的内容会自动显示在这里</p></div>
   }
   return <div className="recent-list">{items.map((item) => <button className="recent-item" key={item.id} type="button" onClick={() => onOpen(item)}><VideoThumb item={item} /><span className="recent-copy"><strong>{item.title}</strong><small>{item.platform} · {item.time}</small></span><ChevronRight size={16} /></button>)}</div>
+}
+
+function BatchParseResults({ items, total, isParsing, selectedIndex, action, favoriteIds, favoritePendingKeys, autoplayMotion, onSelect, onBatchDownload, onDownload, onCopySource, onCopyCover, onFavorite, onReset }) {
+  const successCount = items.filter((item) => item.result).length
+  const failedCount = items.filter((item) => item.error).length
+  const selectedItem = selectedIndex === null ? null : items[selectedIndex]
+  const selectedDetailRef = useRef(null)
+
+  useEffect(() => {
+    if (selectedIndex === null) return undefined
+    const frame = window.requestAnimationFrame(() => {
+      selectedDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [selectedIndex])
+
+  return (
+    <div className="batch-results">
+      <div className="batch-results-toolbar">
+        <div className="batch-results-summary"><span>{isParsing ? <span className="spinner dark" /> : <CheckCircle2 size={17} />}</span><div><strong>{isParsing ? '正在逐条解析' : '批量解析已完成'}</strong><small>{isParsing ? `当前进度 ${items.length}/${total}` : '点击结果卡片可展开完整媒体详情'}</small></div></div>
+        <div className="batch-result-stats"><span className="is-success"><b>{successCount}</b>成功</span><span className="is-error"><b>{failedCount}</b>失败</span><span><b>{Math.max(0, total - items.length)}</b>待处理</span></div>
+        {!isParsing && items.length === total && successCount > 0 && <button type="button" onClick={onBatchDownload}><Download size={15} />批量下载</button>}
+      </div>
+      <div className="batch-progress" aria-label={`批量解析进度 ${items.length}/${total}`}><span style={{ width: `${total ? (items.length / total) * 100 : 0}%` }} /></div>
+      <div className="batch-result-grid">
+        {items.map((item, index) => {
+          const parsed = item.result
+          const selected = selectedIndex === index
+          const cover = parsed?.thumbnail || parsed?.images?.[0] || ''
+          return (
+            <button className={`batch-result-card ${selected ? 'is-selected' : ''} ${parsed ? '' : 'is-failed'}`} key={`${item.url}-${index}`} type="button" disabled={!parsed} onClick={() => onSelect(index)}>
+              <span className="batch-result-cover">{cover ? <img src={cover} alt="" referrerPolicy="no-referrer" /> : parsed ? <Images size={25} /> : <AlertCircle size={25} />}<i>{index + 1}</i></span>
+              <span className="batch-result-copy"><strong>{parsed?.title || item.url}</strong><small>{parsed ? `${parsed.platform} · 点击查看详情` : item.error || '解析失败'}</small></span>
+              <span className={`batch-result-state ${parsed ? 'is-success' : 'is-error'}`}>{parsed ? <CheckCircle2 size={13} /> : <X size={13} />}{parsed ? '成功' : '失败'}</span>
+            </button>
+          )
+        })}
+        {isParsing && items.length < total && <div className="batch-result-pending"><span className="spinner dark" /><strong>正在解析第 {items.length + 1} 条</strong><small>剩余 {total - items.length} 条</small></div>}
+      </div>
+      {!selectedItem?.result && action && action.type !== 'loading' && <div className={`detail-action-message batch-action-message is-${action.type}`} role={action.type === 'error' ? 'alert' : 'status'}>{action.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}<span>{action.text}</span></div>}
+      {selectedItem?.result && <div className="batch-selected-detail" ref={selectedDetailRef}><HomeParseResult key={`${selectedItem.result.sourceUrl}-${selectedItem.result.id}`} result={selectedItem.result} action={action} onDownload={onDownload} onCopySource={onCopySource} onCopyCover={onCopyCover} onFavorite={onFavorite} isFavorite={favoriteIds.includes(selectedItem.result.id)} favoritePending={favoritePendingKeys.includes(selectedItem.result.isRemote === false ? `url:${selectedItem.result.sourceUrl}` : `id:${selectedItem.result.id}`)} autoplayMotion={autoplayMotion} onReset={onReset} /></div>}
+    </div>
+  )
+}
+
+function BatchDownloadDialog({ items, selectedIndices, onToggle, onToggleAll, onClose, onConfirm }) {
+  const successfulItems = items.map((item, index) => ({ ...item, index })).filter((item) => item.result)
+  const allSelected = successfulItems.length > 0 && selectedIndices.length === successfulItems.length
+
+  useEffect(() => {
+    const handleKeyDown = (event) => { if (event.key === 'Escape') onClose() }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [onClose])
+
+  return (
+    <div className="confirm-backdrop batch-download-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+      <section className="batch-download-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-download-title">
+        <header>
+          <span className="batch-download-symbol"><FolderDown size={22} /></span>
+          <div className="batch-download-title-copy"><small>DOWNLOAD QUEUE</small><h2 id="batch-download-title">批量下载</h2><p>选择需要保存的作品，系统将按队列顺序下载原始媒体</p></div>
+          <span className="batch-download-total"><strong>{successfulItems.length}</strong> 个作品</span>
+          <button type="button" aria-label="关闭" onClick={onClose}><X size={17} /></button>
+        </header>
+        <div className="batch-download-toolbar">
+          <button className="batch-select-all" type="button" onClick={onToggleAll}>
+            <span className={allSelected ? 'is-checked' : ''}>{allSelected && <Check size={12} />}</span>
+            <div><strong>{allSelected ? '已选择全部作品' : '选择全部作品'}</strong><small>点击一次快速切换全部项目</small></div>
+          </button>
+          <div className="batch-download-selection"><span>已选</span><strong>{selectedIndices.length}</strong><i>/</i><small>{successfulItems.length}</small></div>
+        </div>
+        <div className="batch-download-list">
+          {successfulItems.map((item) => {
+            const selected = selectedIndices.includes(item.index)
+            const cover = item.result.thumbnail || item.result.images?.[0] || ''
+            const isImage = item.result.mediaType === 'image'
+            const mediaCount = item.result.images?.length || 1
+            return (
+              <button className={selected ? 'is-selected' : ''} type="button" aria-pressed={selected} key={`${item.url}-${item.index}`} onClick={() => onToggle(item.index)}>
+                <span className="batch-download-media">{cover ? <img src={cover} alt="" referrerPolicy="no-referrer" /> : isImage ? <Images size={22} /> : <Video size={22} />}<i>{String(item.index + 1).padStart(2, '0')}</i></span>
+                <span className="batch-download-item-copy"><strong title={item.result.title}>{item.result.title}</strong><small><span>{item.result.platform}</span><i />{isImage ? <><Images size={12} />{mediaCount} 项原始媒体</> : <><Video size={12} />视频原片</>}</small></span>
+                <span className={`batch-download-check ${selected ? 'is-checked' : ''}`}>{selected && <Check size={12} />}</span>
+              </button>
+            )
+          })}
+        </div>
+        <footer><div className="batch-download-footer-copy"><strong>{selectedIndices.length ? `准备下载 ${selectedIndices.length} 个作品` : '尚未选择作品'}</strong><small>{selectedIndices.length ? '文件将保存到设置中的下载目录' : '至少选择一个作品后才能开始下载'}</small></div><div><button className="confirm-cancel" type="button" onClick={onClose}>取消</button><button className="batch-download-confirm" type="button" disabled={!selectedIndices.length} onClick={onConfirm}><Download size={15} />开始下载<span>{selectedIndices.length}</span></button></div></footer>
+      </section>
+    </div>
+  )
 }
 
 function HomeParseResult({ result, action, onDownload, onCopySource, onCopyCover, onFavorite, isFavorite, favoritePending, autoplayMotion, onReset }) {
@@ -2327,8 +2616,9 @@ function VipPage({ user, onRefreshAccount, onRefreshUsage }) {
     if (!selectedPlan) return
     setBusy('online')
     setAction({ type: 'loading', text: '正在创建支付订单…' })
+    let orderNo = ''
     try {
-      const orderNo = createVipOrderNo(user.id)
+      orderNo = createVipOrderNo(user.id)
       const isWechat = paymentMethod === 'wxpay'
       const orderData = await createVipOrder({
         userId: user.id,
@@ -2366,6 +2656,13 @@ function VipPage({ user, onRefreshAccount, onRefreshUsage }) {
       })
       setAction(null)
     } catch (error) {
+      if (orderNo && paymentMethod !== 'wxpay') {
+        try {
+          await cancelVipOrder({ userId: user.id, orderNo })
+        } catch {
+          // If payment page creation/opening fails, best effort cancel the pending order.
+        }
+      }
       setAction({ type: 'error', text: error instanceof Error ? error.message : '创建支付订单失败，请稍后重试' })
     } finally {
       setBusy('')
