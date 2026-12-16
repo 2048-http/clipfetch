@@ -1,4 +1,5 @@
-import { API_BASE_URL } from './authApi'
+import { PARSE_API_BASE_URL, parseApiFetch, parseSessionHeaders } from './parseService'
+import { normalizeMediaGallery, normalizeMediaUrl } from './mediaUrls'
 
 const REQUEST_TIMEOUT = 12000
 
@@ -33,40 +34,12 @@ function formatRecordTime(value) {
   }).format(date)
 }
 
-function parseMediaUrls(value, preserveEmpty = false) {
-  let items = value
-  if (typeof items === 'string') {
-    const text = items.trim()
-    if (!text) return []
-    if (text.startsWith('[') || text.startsWith('{')) {
-      try {
-        items = JSON.parse(text)
-      } catch {
-        items = [text]
-      }
-    } else {
-      items = [text]
-    }
-  }
-  if (!Array.isArray(items)) items = [items]
-
-  const urls = items.map((item) => {
-    if (typeof item === 'string') return item.trim()
-    if (!item || typeof item !== 'object') return ''
-    const candidate = item.url || item.video_url || item.live_url || item.src || item.image
-    return typeof candidate === 'string' ? candidate.trim() : ''
-  })
-  return preserveEmpty ? urls : urls.filter(Boolean)
-}
-
 function mapRecord(record) {
   const status = String(record?.status || '').toLowerCase()
-  const images = parseMediaUrls(record?.images)
-  const liveVideos = parseMediaUrls(record?.live_video_url, true)
-  const videoUrl = typeof record?.video_url === 'string' ? record.video_url.trim() : ''
-  const proxyUrl = videoUrl && !videoUrl.includes('/video_proxy.php') && !videoUrl.includes('oss.xiaofi.cn')
-    ? `${API_BASE_URL}/video_proxy.php?url=${encodeURIComponent(videoUrl)}`
-    : ''
+  const { images, liveVideos } = normalizeMediaGallery(record)
+  const proxyUrl = normalizeMediaUrl(record?.proxy_url)
+  const videoUrl = normalizeMediaUrl(record?.video_url) || proxyUrl
+  const downloadUrl = normalizeMediaUrl(record?.download_url) || videoUrl
 
   return {
     id: Number(record?.id),
@@ -75,23 +48,25 @@ function mapRecord(record) {
     time: formatRecordTime(record?.created_at),
     createdAt: record?.created_at || '',
     status: status === 'success' ? 'ready' : (status || 'ready'),
-    thumbnail: record?.cover_image || '',
+    thumbnail: normalizeMediaUrl(record?.cover_image) || normalizeMediaUrl(record?.cover_proxy) || images[0] || '',
     sourceUrl: record?.url || '',
     videoUrl,
+    downloadUrl,
     proxyUrl,
-    playbackUrls: [...new Set([videoUrl, proxyUrl].filter(Boolean))],
+    playbackUrls: [...new Set([videoUrl, proxyUrl, downloadUrl].filter(Boolean))],
     liveVideoUrl: liveVideos.find(Boolean) || '',
     liveVideos,
     mediaType: record?.media_type || 'video',
     author: record?.author?.trim() || '',
-    avatarUrl: record?.avatar || '',
+    avatarUrl: normalizeMediaUrl(record?.avatar) || normalizeMediaUrl(record?.avatar_proxy),
+    musicUrl: normalizeMediaUrl(record?.music) || normalizeMediaUrl(record?.music_url),
     images,
     hasLivePhotos: liveVideos.some(Boolean),
     isRemote: true,
   }
 }
 
-async function requestParseRecords(userId, body, signal) {
+async function requestParseRecords(userId, body, signal, endpoint = 'get_parse_records.php') {
   const numericUserId = Number(userId)
   if (!Number.isInteger(numericUserId) || numericUserId <= 0) {
     throw new ParseRecordsApiError('登录信息无效，请退出后重新登录')
@@ -103,13 +78,12 @@ async function requestParseRecords(userId, body, signal) {
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
 
   try {
-    const response = await fetch(`${API_BASE_URL}/get_parse_records.php`, {
+    const isStatus = endpoint === 'parse_qsy_status.php'
+    const params = { user_id: numericUserId, ...body }
+    const response = await parseApiFetch(`${PARSE_API_BASE_URL}/${endpoint}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: numericUserId,
-        ...body,
-      }),
+      headers: { 'Content-Type': isStatus ? 'application/x-www-form-urlencoded' : 'application/json', ...parseSessionHeaders(userId) },
+      body: isStatus ? new URLSearchParams(params).toString() : JSON.stringify(params),
       signal: controller.signal,
     })
 
@@ -140,6 +114,13 @@ async function requestParseRecords(userId, body, signal) {
     window.clearTimeout(timeout)
     signal?.removeEventListener('abort', abortFromCaller)
   }
+}
+
+export async function getParseRecordId(userId, sourceUrl, { signal } = {}) {
+  const data = await requestParseRecords(userId, { url: sourceUrl }, signal, 'parse_qsy_status.php')
+  const id = Number(data.record_id)
+  if (!Number.isInteger(id) || id <= 0) throw new ParseRecordsApiError('解析记录正在同步，请稍后再收藏')
+  return id
 }
 
 export async function getParseRecords(userId, { page = 1, pageSize = 20, signal } = {}) {
@@ -197,9 +178,9 @@ export async function deleteParseRecord(userId, recordId, { signal } = {}) {
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
 
   try {
-    const response = await fetch(`${API_BASE_URL}/delete_parse_record.php`, {
+    const response = await parseApiFetch(`${PARSE_API_BASE_URL}/delete_parse_record.php`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...parseSessionHeaders(userId) },
       body: JSON.stringify({ user_id: numericUserId, id: numericRecordId }),
       signal: controller.signal,
     })

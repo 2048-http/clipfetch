@@ -1,4 +1,4 @@
-import { API_BASE_URL } from './authApi'
+import { PARSE_API_BASE_URL, parseApiFetch, parseSessionHeaders } from './parseService'
 
 const REQUEST_TIMEOUT = 12000
 
@@ -26,9 +26,9 @@ async function requestUsage(userId, action, { signal, type } = {}) {
 
   try {
     const isWrite = action === 'add'
-    const response = await fetch(`${API_BASE_URL}/user_usage.php${isWrite ? '' : `?${params}`}`, {
+    const response = await parseApiFetch(`${PARSE_API_BASE_URL}/user_usage.php${isWrite ? '' : `?${params}`}`, {
       method: isWrite ? 'POST' : 'GET',
-      headers: isWrite ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
+      headers: { ...parseSessionHeaders(userId), ...(isWrite ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) },
       body: isWrite ? params.toString() : undefined,
       cache: 'no-store',
       signal: controller.signal,

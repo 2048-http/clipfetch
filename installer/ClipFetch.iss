@@ -1,6 +1,6 @@
 #define MyAppName "ClipFetch"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.5"
+#define MyAppVersion "1.1.6"
 #endif
 #define MyAppPublisher "QStudio"
 #define MyAppExeName "clipfetch.exe"

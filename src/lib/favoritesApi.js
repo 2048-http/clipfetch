@@ -1,4 +1,5 @@
-import { API_BASE_URL } from './authApi'
+import { PARSE_API_BASE_URL, parseApiFetch, parseSessionHeaders } from './parseService'
+import { getParseRecordId } from './parseRecordsApi'
 
 const REQUEST_TIMEOUT = 12000
 
@@ -86,9 +87,9 @@ async function requestFavorites(userId, body, { signal, allowMissing = false } =
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
 
   try {
-    const response = await fetch(`${API_BASE_URL}/favorites.php`, {
+    const response = await parseApiFetch(`${PARSE_API_BASE_URL}/favorites.php`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...parseSessionHeaders(userId) },
       body: JSON.stringify({ user_id: numericUserId, ...body }),
       signal: controller.signal,
     })
@@ -146,7 +147,7 @@ export async function checkFavoriteIds(userId, recordIds, { signal } = {}) {
 
 export async function addFavorite(userId, record, { signal } = {}) {
   if (!record?.sourceUrl) throw new FavoritesApiError('这条内容缺少原始链接，暂时无法收藏')
-  const recordId = record.isRemote ? Number(record.id) : 0
+  const recordId = record.isRemote ? Number(record.id) : await getParseRecordId(userId, record.sourceUrl, { signal })
   const payload = await requestFavorites(userId, {
     action: 'add',
     record_id: Number.isInteger(recordId) && recordId > 0 ? recordId : 0,

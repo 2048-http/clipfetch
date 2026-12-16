@@ -12,6 +12,7 @@ import { getAccountProfile } from './lib/accountApi'
 import { deleteParseRecord, getParseRecord, getParseRecords } from './lib/parseRecordsApi'
 import { addFavorite, checkFavoriteIds, getFavorites, removeFavorite } from './lib/favoritesApi'
 import { extractShareUrl, getParseEngines, parseVideoLink } from './lib/videoParseApi'
+import { hasParseSession } from './lib/parseService'
 import { cancelVipOrder, createAlipayPayment, createVipOrder, getVipInfo, getVipPlans, getVipRecords, notifyWechatPaid, purchaseVipWithPoints, queryAlipayPayment } from './lib/vipApi'
 import { LAST_PAGE_STORAGE_KEY, formatDownloadTitle, readSettings, resetSettings, writeSettings } from './lib/settings'
 import { checkDownloadAllowance, getUserUsage, recordDownloadUsage } from './lib/usageApi'
@@ -106,6 +107,7 @@ function readStoredUser() {
     const value = window.localStorage.getItem(AUTH_STORAGE_KEY) || window.sessionStorage.getItem(AUTH_STORAGE_KEY)
     if (!value) return null
     const user = JSON.parse(value)
+    if (!hasParseSession(user)) return null
     return { ...user, avatarUrl: normalizeAvatarUrl(user.avatarUrl) }
   } catch {
     return null
@@ -487,12 +489,13 @@ function QrLoginPanel({ onAuthenticated }) {
 
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     let countdownTimer
     let pollTimer
 
     const start = async () => {
       try {
-        const session = await createQrLoginSession()
+        const session = await createQrLoginSession({ signal: controller.signal })
         if (!active) return
         setRemaining(session.expiresIn)
         const expiresAt = Date.now() + session.expiresIn * 1000
@@ -508,8 +511,13 @@ function QrLoginPanel({ onAuthenticated }) {
         countdownTimer = window.setInterval(() => setRemaining(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))), 1000)
 
         const poll = async () => {
+          if (Date.now() >= expiresAt) {
+            setStatus('expired')
+            window.clearInterval(countdownTimer)
+            return
+          }
           try {
-            const result = await checkQrLoginSession(session.token)
+            const result = await checkQrLoginSession(session.token, { signal: controller.signal })
             if (!active) return
             setStatus(result.status)
             if (result.status === 'confirmed' && result.user) { onAuthenticated(result.user, true); return }
@@ -530,7 +538,7 @@ function QrLoginPanel({ onAuthenticated }) {
     }
 
     start()
-    return () => { active = false; window.clearInterval(countdownTimer); window.clearTimeout(pollTimer) }
+    return () => { active = false; controller.abort(); window.clearInterval(countdownTimer); window.clearTimeout(pollTimer) }
   }, [revision, onAuthenticated])
 
   const refresh = () => {
@@ -550,6 +558,7 @@ function QrLoginPanel({ onAuthenticated }) {
         <span className="qr-corner corner-bottom-left" /><span className="qr-corner corner-bottom-right" />
         {qrData && <img src={qrData} alt="ClipFetch 扫码登录二维码" />}
         {!qrData && !loadError && <span className="qr-loading"><span className="spinner dark" />正在生成</span>}
+        {!qrData && loadError && <button className="qr-expired" type="button" onClick={refresh}><RefreshCw size={22} /><strong>二维码加载失败</strong><small>点击重新获取</small></button>}
         {!expired && qrData && <span className="qr-scan-line" aria-hidden="true" />}
         {expired && <button className="qr-expired" type="button" onClick={refresh}><RefreshCw size={22} /><strong>二维码已失效</strong><small>点击刷新</small></button>}
       </div>
@@ -1076,7 +1085,7 @@ function App() {
     setResultAction(null)
     setNotice({ type: 'loading', text: `正在通过${activeParseEngine?.name || '智能路由'}解析${detectPlatform(sourceUrl) === '自动识别平台' ? '分享内容' : detectPlatform(sourceUrl)}…` })
     try {
-      const item = await parseVideoLink(user.id, sourceUrl, { signal: controller.signal, engine: parseEngine })
+      const item = await parseVideoLink(user.id, sourceUrl, { signal: controller.signal, engine: parseEngine, engines: parseEngines })
       setResult(item)
       setHistory((items) => [item, ...items.filter((record) => record.sourceUrl !== item.sourceUrl)].slice(0, RECORDS_PAGE_SIZE))
       if (!history.some((record) => record.sourceUrl === item.sourceUrl)) setRecordsTotal((total) => total + 1)

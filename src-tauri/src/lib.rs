@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -175,6 +176,54 @@ fn validate_url(url: &str) -> Result<(), String> {
     } else {
         Err("请输入有效的 http(s) 视频链接".into())
     }
+}
+
+#[derive(Serialize)]
+struct ParseApiResponse {
+    status: u16,
+    body: String,
+}
+
+#[tauri::command]
+async fn request_parse_api(
+    url: String,
+    method: String,
+    body: Option<String>,
+) -> Result<ParseApiResponse, String> {
+    validate_url(&url)?;
+    if !matches!(method.as_str(), "GET" | "POST")
+        || !url.split('?').next().unwrap_or_default().ends_with(".php") {
+        return Err("不支持的解析服务请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        // Configuration goes through stdin so login passwords and bearer tokens
+        // never appear in the process command line. Do not follow redirects.
+        let quote = |value: &str| serde_json::to_string(value).map_err(|_| "请求编码失败".to_string());
+        let mut config = format!("url = {}\nheader = \"Accept: application/json\"\nheader = \"Content-Type: application/json\"\nheader = \"X-CS-Encrypted: 1\"\n", quote(&url)?);
+        if let Some(value) = body {
+            config.push_str(&format!("data = {}\n", quote(&value)?));
+        }
+        let mut curl = Command::new("curl.exe");
+        curl.args(["--disable", "--config", "-", "--silent", "--show-error", "--request", &method,
+            "--connect-timeout", "15", "--max-time", "180", "--max-filesize", "16777216",
+            "--write-out", "\n%{http_code}"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        hide_console(&mut curl);
+        let mut child = curl.spawn().map_err(|_| "无法启动解析服务请求".to_string())?;
+        let write_result = child.stdin.take().ok_or_else(|| "无法写入解析请求".to_string())?
+            .write_all(config.as_bytes());
+        if write_result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法写入解析请求".into());
+        }
+        let output = child.wait_with_output().map_err(|_| "解析服务请求失败".to_string())?;
+        if !output.status.success() { return Err("无法连接解析服务，请检查网络后重试".into()); }
+        let text = String::from_utf8(output.stdout).map_err(|_| "解析服务返回数据编码无效".to_string())?;
+        let (body, status) = text.rsplit_once('\n').ok_or_else(|| "解析服务响应无效".to_string())?;
+        let status = status.trim().parse::<u16>().map_err(|_| "解析服务状态码无效".to_string())?;
+        Ok(ParseApiResponse { status, body: body.to_string() })
+    }).await.map_err(|_| "解析服务请求失败".to_string())?
 }
 
 fn format_duration(seconds: f64) -> String {
@@ -648,6 +697,7 @@ async fn download_files(
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            request_parse_api,
             parse_video,
             download_video,
             download_record_video,

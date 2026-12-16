@@ -1,4 +1,5 @@
-import { API_BASE_URL } from './authApi'
+import { PARSE_API_BASE_URL, parseApiFetch, parseSessionHeaders } from './parseService'
+import { normalizeMediaGallery, normalizeMediaUrl } from './mediaUrls'
 
 const PARSE_TIMEOUT = 180_000
 const PARSE_ENGINE_ENDPOINTS = {
@@ -7,6 +8,17 @@ const PARSE_ENGINE_ENDPOINTS = {
   crawler: 'parse_video_crawler.php',
   qsy: 'parse_qsy.php',
   cyapi: 'parse_video_cyapi.php',
+}
+
+const PLATFORM_ENDPOINTS = {
+  x: 'parse_x.php',
+  instagram: 'parse_instagram.php',
+  threads: 'parse_threads.php',
+  youtube: 'parse_youtube.php',
+  facebook: 'parse_facebook.php',
+  tiktok: 'parse_tiktok.php',
+  bilibili: 'parse_bilibili.php',
+  wechatChannels: 'parse_wechat_channels.php',
 }
 
 export class VideoParseApiError extends Error {
@@ -24,61 +36,30 @@ export function extractShareUrl(value) {
   return match[0].replace(/[，。！？、；：）】》”’),.;:!?]+$/u, '')
 }
 
-function normalizeMediaUrl(value) {
-  const url = typeof value === 'string' ? value.trim() : ''
-  if (!url) return ''
-  try {
-    return new URL(url, `${API_BASE_URL}/`).href
-  } catch {
-    return ''
-  }
-}
-
-function normalizeUrls(value, preserveEmpty = false) {
-  let values = value
-  if (typeof values === 'string') {
-    const text = values.trim()
-    if (!text) return []
-    try {
-      values = JSON.parse(text)
-    } catch {
-      values = text.match(/https?:\/\/[^\s,"']+/gi) || [text]
-    }
-  }
-  if (!Array.isArray(values)) values = [values]
-  const urls = values.map((item) => {
-    if (typeof item === 'string') return normalizeMediaUrl(item)
-    if (!item || typeof item !== 'object') return ''
-    const candidate = item.url || item.video_url || item.live_url || item.src || item.image || item.cover
-    return normalizeMediaUrl(candidate)
-  })
-  return preserveEmpty ? urls : urls.filter(Boolean)
-}
-
 function normalizeResult(data, sourceUrl) {
-  const type = String(data?.type || '').toLowerCase()
-  const images = normalizeUrls(data?.images)
-  const rawLiveVideos = normalizeUrls(data?.images_live, true)
-  const liveVideos = images.map((_, index) => rawLiveVideos[index] || '')
-  const isImage = ['image', 'images', 'live', 'live_photo', 'gallery'].includes(type) || (!data?.video_url && !data?.url && images.length > 0)
-  const videoUrl = isImage ? '' : normalizeMediaUrl(data?.video_url || data?.url)
-  const downloadUrl = isImage ? '' : normalizeMediaUrl(data?.download_url || videoUrl)
+  const type = String(data?.type || data?.media_type || '').toLowerCase()
+  const { images, liveVideos } = normalizeMediaGallery(data)
+  const isImage = ['image', 'images', 'live', 'live_photo', 'gallery'].includes(type) || (!data?.video_url && !data?.url && !data?.download_url && images.length > 0)
   const proxyUrl = isImage ? '' : normalizeMediaUrl(data?.proxy_url)
+  const videoUrl = isImage ? '' : normalizeMediaUrl(data?.video_url) || normalizeMediaUrl(data?.url) || proxyUrl || normalizeMediaUrl(data?.download_url)
+  const downloadUrl = isImage ? '' : normalizeMediaUrl(data?.download_url) || videoUrl
   const playbackUrls = [...new Set([videoUrl, proxyUrl, downloadUrl].filter(Boolean))]
-  const thumbnail = normalizeMediaUrl(data?.cover || images[0])
+  const thumbnail = normalizeMediaUrl(data?.cover) || normalizeMediaUrl(data?.cover_proxy) || normalizeMediaUrl(data?.cover_image) || images[0] || ''
   const width = Math.max(0, Number(data?.download_width) || 0)
   const height = Math.max(0, Number(data?.download_height) || 0)
+  const recordId = Number(data?.parse_record_id)
+  const hasRecordId = Number.isInteger(recordId) && recordId > 0
 
   if (isImage && !images.length) throw new VideoParseApiError('解析成功，但接口没有返回可用图片')
   if (!isImage && !videoUrl && !downloadUrl) throw new VideoParseApiError('解析成功，但接口没有返回可用视频')
 
   return {
-    id: Date.now(),
+    id: hasRecordId ? recordId : Date.now(),
     title: String(data?.title || data?.desc || '').trim() || '未命名内容',
-    description: String(data?.desc || '').trim(),
+    description: String(data?.desc || data?.content || '').trim(),
     platform: String(data?.platform || '').trim() || '未知平台',
     author: String(data?.author || '').trim(),
-    avatarUrl: normalizeMediaUrl(data?.avatar),
+    avatarUrl: normalizeMediaUrl(data?.avatar) || normalizeMediaUrl(data?.avatar_proxy),
     time: '刚刚',
     createdAt: new Date().toISOString(),
     status: 'ready',
@@ -93,41 +74,58 @@ function normalizeResult(data, sourceUrl) {
     images,
     mediaType: isImage ? 'image' : 'video',
     hasLivePhotos: liveVideos.some(Boolean),
-    musicUrl: normalizeMediaUrl(data?.music),
+    musicUrl: normalizeMediaUrl(data?.music) || normalizeMediaUrl(data?.music_url),
     parseTime: Math.max(0, Number(data?.parse_time) || 0),
     resolution: width && height ? `${width} × ${height}` : '',
     stats: data?.stats && typeof data.stats === 'object' ? data.stats : {},
     tokensBalance: Number.isFinite(Number(data?.tokens_balance)) ? Number(data.tokens_balance) : null,
     tokensConsumed: Math.max(0, Number(data?.tokens_consumed) || 0),
     ossAsync: Boolean(data?.oss_async),
-    isRemote: false,
+    isRemote: hasRecordId,
   }
 }
 
-function endpointForUrl(sourceUrl, engine) {
-  if (engine && engine !== 'auto') return PARSE_ENGINE_ENDPOINTS[engine] || PARSE_ENGINE_ENDPOINTS.v1
+function safeEndpoint(value) {
+  return typeof value === 'string' && value.length <= 128 && !value.startsWith('/') && !value.includes('..') && /^[A-Za-z0-9_./-]+\.php$/.test(value)
+}
+
+function endpointForUrl(sourceUrl, engine, engines) {
+  const endpointForKey = (key) => {
+    const configured = engines.find((item) => item.key === key)
+    if (configured && !configured.accessible) throw new VideoParseApiError(configured.ban_reason || (configured.vip_only ? '该解析接口仅限会员使用' : '该解析接口已停用'))
+    if (safeEndpoint(configured?.endpoint)) return configured.endpoint
+    const endpoint = PARSE_ENGINE_ENDPOINTS[key] || PLATFORM_ENDPOINTS[key]
+    if (!endpoint) throw new VideoParseApiError('解析接口无效，请重新选择接口引擎')
+    return endpoint
+  }
+  if (engine && engine !== 'auto') return endpointForKey(engine)
   let host
   try {
     host = new URL(sourceUrl).hostname.toLowerCase().replace(/^www\./, '')
   } catch {
-    return PARSE_ENGINE_ENDPOINTS.v1
+    return endpointForKey('v1')
   }
-  if (host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host.endsWith('fxtwitter.com') || host.endsWith('vxtwitter.com')) return 'parse_x.php'
-  if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'parse_instagram.php'
-  if (host === 'threads.net' || host.endsWith('.threads.net') || host === 'threads.com' || host.endsWith('.threads.com')) return 'parse_threads.php'
-  if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'parse_youtube.php'
-  if (host === 'facebook.com' || host.endsWith('.facebook.com') || host === 'fb.watch') return 'parse_facebook.php'
-  return PARSE_ENGINE_ENDPOINTS.v1
+  const matches = (...domains) => domains.some((domain) => host === domain || host.endsWith(`.${domain}`))
+  if (matches('x.com', 'twitter.com', 'fxtwitter.com', 'vxtwitter.com')) return endpointForKey('x')
+  if (matches('instagram.com', 'instagr.am')) return endpointForKey('instagram')
+  if (matches('threads.net', 'threads.com')) return endpointForKey('threads')
+  if (matches('youtube.com', 'youtu.be')) return endpointForKey('youtube')
+  if (matches('facebook.com', 'fb.watch', 'fb.com')) return endpointForKey('facebook')
+  if (matches('tiktok.com')) return endpointForKey('tiktok')
+  if (matches('bilibili.com', 'b23.tv', 'bili2233.cn', 'biliurl.cn')) return endpointForKey('bilibili')
+  if (matches('channels.weixin.qq.com', 'finder.video.qq.com') || (matches('weixin.qq.com') && /^\/sph(?:\/|$)/i.test(new URL(sourceUrl).pathname))) return endpointForKey('wechatChannels')
+  return endpointForKey('v1')
 }
 
 export async function getParseEngines(userId, { signal } = {}) {
-  const response = await fetch(`${API_BASE_URL}/get_parse_apis.php?user_id=${encodeURIComponent(userId)}`, { signal })
+  const response = await parseApiFetch(`${PARSE_API_BASE_URL}/get_parse_apis.php?user_id=${encodeURIComponent(userId)}`, { signal, headers: parseSessionHeaders(userId) })
   const payload = await response.json()
-  if (!response.ok || payload?.code !== 200 || !Array.isArray(payload.data)) {
-    throw new VideoParseApiError(payload?.msg || '获取接口引擎失败')
+  if (!response.ok || Number(payload?.code) !== 200 || !Array.isArray(payload.data)) {
+    throw new VideoParseApiError(payload?.message || payload?.msg || '获取接口引擎失败')
   }
-  return payload.data.filter((engine) => Object.hasOwn(PARSE_ENGINE_ENDPOINTS, engine?.key)).map((engine) => ({
+  return payload.data.filter((engine) => engine?.key && (safeEndpoint(engine.endpoint) || Object.hasOwn(PARSE_ENGINE_ENDPOINTS, engine.key) || Object.hasOwn(PLATFORM_ENDPOINTS, engine.key))).map((engine) => ({
     key: engine.key,
+    endpoint: safeEndpoint(engine.endpoint) ? engine.endpoint : PARSE_ENGINE_ENDPOINTS[engine.key] || PLATFORM_ENDPOINTS[engine.key],
     name: String(engine.name || engine.key),
     description: String(engine.description || ''),
     enabled: engine.enabled === true,
@@ -138,7 +136,7 @@ export async function getParseEngines(userId, { signal } = {}) {
   }))
 }
 
-export async function parseVideoLink(userId, value, { signal, engine = 'auto' } = {}) {
+export async function parseVideoLink(userId, value, { signal, engine = 'auto', engines = [] } = {}) {
   const numericUserId = Number(userId)
   const sourceUrl = extractShareUrl(value)
   if (!Number.isInteger(numericUserId) || numericUserId <= 0) {
@@ -152,15 +150,18 @@ export async function parseVideoLink(userId, value, { signal, engine = 'auto' } 
     throw new VideoParseApiError('链接格式不正确，请重新复制分享链接')
   }
 
+  if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
+  const sessionHeaders = parseSessionHeaders(userId)
+  if (!sessionHeaders.Authorization) throw new VideoParseApiError('缺少解析登录凭证，请退出后使用账号密码重新登录')
   const controller = new AbortController()
   const abortFromCaller = () => controller.abort()
   signal?.addEventListener('abort', abortFromCaller, { once: true })
   const timeout = window.setTimeout(() => controller.abort(), PARSE_TIMEOUT)
 
   try {
-    const response = await fetch(`${API_BASE_URL}/${endpointForUrl(sourceUrl, engine)}`, {
+    const response = await parseApiFetch(`${PARSE_API_BASE_URL}/${endpointForUrl(sourceUrl, engine, engines)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders },
       body: JSON.stringify({ user_id: numericUserId, url: sourceUrl }),
       signal: controller.signal,
     })
